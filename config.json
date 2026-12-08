@@ -16,7 +16,13 @@
     "effort": "high",
     "verify_effort": "medium",
     "max_budget_usd": 3,
-    "timeout_seconds": 600
+    "timeout_seconds": 600,
+    "verify_model": "sonnet",
+    "verify_batch": 12,
+    "fix_model": null,
+    "fix_effort": "medium",
+    "fallback_model": "sonnet",
+    "retries": 1
   },
   "verify": true,
   "fix": {
@@ -102,7 +108,8 @@
         ],
         "rules_files": []
       }
-    }
+    },
+    "docs_effort": null
   },
   "block_on_csync": false,
   "csync": {

@@ -31,7 +31,7 @@ CONFIG_PATH = HOME_DIR / "config.json"
 STATE_DIR = Path(os.environ.get("PUSHGUARD_STATE_DIR") or os.environ.get("AI_REVIEWER_STATE_DIR") or HOME_DIR / ".state")
 REPORT_DIR = Path(os.environ.get("PUSHGUARD_REPORT_DIR") or os.environ.get("AI_REVIEWER_REPORT_DIR") or HOME_DIR / "reports")
 ZERO = "0" * 40
-PROMPT_VERSION = "7"
+PROMPT_VERSION = "8"
 SEVERITIES = ["critical", "major", "minor"]
 CATEGORIES = ["bug", "security", "csync", "repo-rule", "performance", "other"]
 
@@ -572,10 +572,18 @@ def detect_check_command(repo, cfg, changed):
 READ_TOOLS = "Read,Grep,Glob,Bash(git diff:*),Bash(git show:*),Bash(git log:*)"
 
 
-def claude(repo, system, prompt, schema, cfg, tools="Read,Grep,Glob,Bash", allowed=READ_TOOLS, effort=None):
+class ClaudeError(RuntimeError):
+    """A Claude call that failed; cost is what it spent before failing."""
+
+    def __init__(self, msg, cost=0.0, retry=True):
+        super().__init__(msg)
+        self.cost, self.retry = cost, retry
+
+
+def claude_once(repo, system, prompt, schema, cfg, tools, allowed, effort, model):
     exe = shutil.which("claude")
     if not exe:
-        raise RuntimeError("claude command not found")
+        raise ClaudeError("claude command not found", retry=False)
     c = cfg.get("claude", {})
     args = [
         exe, "-p", "--output-format", "json", "--json-schema", json.dumps(schema),
@@ -585,16 +593,41 @@ def claude(repo, system, prompt, schema, cfg, tools="Read,Grep,Glob,Bash", allow
         "--effort", effort or c.get("effort", "high"),
         "--max-budget-usd", str(c.get("max_budget_usd", 3)),
     ]
-    if c.get("model"):
-        args += ["--model", c["model"]]
-    proc = run(args, cwd=repo, check=False, timeout=c.get("timeout_seconds", 600), input_text=prompt)
+    if model:
+        args += ["--model", model]
+    if c.get("fallback_model") and c["fallback_model"] != model:
+        args += ["--fallback-model", c["fallback_model"]]  # used when the main model is overloaded
+    try:
+        proc = run(args, cwd=repo, check=False, timeout=c.get("timeout_seconds", 600), input_text=prompt)
+    except subprocess.TimeoutExpired:
+        raise ClaudeError(f"claude timed out after {c.get('timeout_seconds', 600)}s")
     try:
         data = json.loads(proc.stdout)
     except json.JSONDecodeError:
-        raise RuntimeError(f"claude returned no JSON: {(proc.stderr or proc.stdout).strip()[:300]}")
+        raise ClaudeError(f"claude returned no JSON: {(proc.stderr or proc.stdout).strip()[:300]}")
+    cost = float(data.get("total_cost_usd") or 0)
     if data.get("is_error") or not data.get("structured_output"):
-        raise RuntimeError(f"claude error: {str(data.get('result'))[:300]}")
-    return data["structured_output"], float(data.get("total_cost_usd") or 0)
+        over_budget = "budget" in str(data.get("subtype", "")) or "budget" in str(data.get("result", "")).lower()
+        raise ClaudeError(f"claude error: {str(data.get('subtype') or '')} {str(data.get('result'))[:300]}",
+                          cost, retry=not over_budget)
+    return data["structured_output"], cost
+
+
+def claude(repo, system, prompt, schema, cfg, tools="Read,Grep,Glob,Bash", allowed=READ_TOOLS, effort=None,
+           model=None):
+    """One headless Claude call, retried once when it fails for a reason a retry can fix (timeout,
+    no JSON, overload). Not retried when it ran out of budget: that would only spend it again."""
+    model = model or cfg.get("claude", {}).get("model")
+    spent, tries = 0.0, 1 + max(0, int(cfg.get("claude", {}).get("retries", 1)))
+    for attempt in range(tries):
+        try:
+            out, cost = claude_once(repo, system, prompt, schema, cfg, tools, allowed, effort, model)
+            return out, cost + spent
+        except ClaudeError as exc:
+            spent += exc.cost
+            if not exc.retry or attempt == tries - 1:
+                raise ClaudeError(str(exc), spent, retry=False)
+            say(color(f"  Claude call failed ({str(exc)[:120]}); retrying once…", "33"))
 
 
 FINDING_SCHEMA = {
@@ -605,10 +638,11 @@ FINDING_SCHEMA = {
         "severity": {"type": "string", "enum": SEVERITIES},
         "category": {"type": "string", "enum": CATEGORIES},
         "title": {"type": "string"},
+        "failure_scenario": {"type": "string"},
         "explanation": {"type": "string"},
         "suggestion": {"type": "string"},
     },
-    "required": ["file", "line", "severity", "category", "title", "explanation", "suggestion"],
+    "required": ["file", "line", "severity", "category", "title", "failure_scenario", "explanation", "suggestion"],
     "additionalProperties": False,
 }
 
@@ -616,12 +650,25 @@ REVIEW_SYSTEM = """You are a meticulous senior code reviewer running before a gi
 that after this push the pull request needs no further review comments, so report EVERY real
 defect in the lines this push adds or changes, including minor ones. Do not cap the number.
 
-Work through each changed function, endpoint, component, migration and seed against the
-checklist sections you are given in <focus>.
+How to work (this is how the review comments this repository acts on were found):
+1. Read the whole diff first and write down what the change is trying to do.
+2. For each changed function, endpoint, component, migration, seed and document, trace one
+   normal path and then the paths a second actor takes: a second request or tab, a save
+   still pending, a failed request, an older client, an effective date in the future or
+   past, a reopened or reverted item, the bulk/import/approval path to the same data.
+3. Follow the data out of the diff: Grep for the callers of a changed function, the other
+   writers of a changed column, the readers of a changed field, and the docs and tests that
+   describe the changed behaviour. Many real defects sit where the diff meets unchanged code.
+4. Ask the checklist questions in <focus> of each changed unit.
+5. Keep a finding only if you can state a concrete failure_scenario: the inputs or state,
+   the steps, and the wrong result (for example: "an employee with a pending job change
+   edits pay rate; Save sends the old rate; the approved change overwrites the edit").
+   If you cannot write one from the code you read, drop it.
 
-Use Read, Grep, Glob and read-only git commands to see how changed code is called and what
-it calls before you claim a defect; drop anything you cannot support from the code. Do not
-report pure style, formatting or naming taste, or anything ruff, mypy, eslint or tsc enforce.
+Title each finding as the failure, in one sentence ("Undo can corrupt pay lines when the
+pay group changes after Start"), not as an instruction. Point file and line at the changed
+line that causes it. Do not report pure style, formatting or naming taste, or anything ruff,
+mypy, eslint or tsc enforce. Do not repeat a scanner finding you are given.
 
 Severity: critical = will break production, lose or corrupt data, leak secrets, or fail a
 blocking CSync check; major = wrong behaviour or wrong data on a normal path; minor = an edge
@@ -671,7 +718,16 @@ F5. Keyboard and accessibility: can every new control be reached and operated by
 F6. Lists and search: does search or selection cover every page, not only the first? Are list
     keys stable ids, not positions? Do sizes come from measurement, not assumed pixel values?
 F7. Values: units, time zones, formats and labels match what the backend returns and what the
-    user's settings say; read-only views use the same formatting as editable ones.""",
+    user's settings say; read-only views use the same formatting as editable ones.
+F8. Forms built from configuration or loaded data: can Save run before the configuration,
+    lookups or definitions have loaded, or after they failed? Can a required field be hidden
+    or disabled so Save can never succeed? Does changing a parent field (location, job,
+    country, unit) clear or re-validate the children that depended on it?
+F9. Partial edit forms: does saving send fields the form does not show, so they are dropped
+    or reset? Does a value the user typed survive a step change, a refetch or a default
+    recomputation?
+F10. A revert or restyle: does it bring back behaviour, glyphs, guards or states that the
+    reverted code had fixed?""",
     "backend": """For every changed endpoint, service, model, migration and seed, ask:
 B1. Check-then-write: can two requests pass the same check before either writes? Is the read
     and the write in one transaction, with a unique constraint or lock where it matters?
@@ -687,14 +743,27 @@ B6. Schema and seeds: does an existing database get the change (migration or bac
     a fresh one? Are seed ids and references still consistent?
 B7. Deletes and type changes: what happens to rows that reference the changed row?
 B8. Tests: fixed dates that will expire, missing cleanup, global settings not restored, asserts
-    that no longer test the change.""",
+    that no longer test the change, a monkeypatch that does not reach the code under test,
+    tests that pass or fail depending on which module ran first.
+B9. Approval and pending work: when a request waits for approval, is the stored payload still
+    valid when it is approved (a later edit, a changed threshold or approver, a duplicate
+    pick, a decided step)? Can another path (a different id, a life event, a bulk action)
+    skip the approval? Is a denied or cancelled item still blocking a resubmission?
+B10. Future-dated and effective-dated changes: is a change with a future effective date
+    applied now, or a pending change expired, overwritten or blanked by another save?
+B11. Sensitive data: are account numbers, SSNs or tokens stored in request payloads, logs,
+    audit rows or responses that do not need them in full?""",
     "docs": """For every changed document, ask:
 D1. Is a behaviour that depends on configuration stated as always true?
 D2. Does a new fact leave an older conflicting statement elsewhere in the same file or docs?
 D3. Do status, tracker, index and coverage files that list this item still agree with it?
 D4. Do links, paths, ids and labels point at things that exist and match the code?
 D5. Are limitations recorded where the repository says they belong?
-D6. Was a generated file edited by hand instead of regenerated? Does the Markdown render?""",
+D6. Was a generated file edited by hand instead of regenerated? Does the Markdown render?
+D7. Does each claim cite a source that really shows it? Is a fact the source does not settle
+    kept open or unconfirmed instead of stated as settled?
+D8. Are new ids, decision numbers and headings unique? Is a "next step" or status still true
+    after this change merges?""",
 }
 
 
@@ -714,6 +783,13 @@ def area_rules(area, cfg):
             parts.append(f"Defect patterns this repository has had before ({area}). Use them as questions to "
                          f"ask of the new code; report only what the code really does:\n{p.read_text()}")
     return "\n\n".join(x for x in parts if x)
+
+
+def review_effort(group, cfg):
+    """Docs-only groups need less reasoning than code: review.docs_effort (default medium)."""
+    if all(file_area(f, cfg) == "docs" for f in group):
+        return cfg.get("review", {}).get("docs_effort") or cfg.get("claude", {}).get("effort", "high")
+    return cfg.get("claude", {}).get("effort", "high")
 
 
 def plan_passes(files, cfg):
@@ -746,13 +822,24 @@ REVIEW_SCHEMA = {
 }
 
 VERIFY_SYSTEM = """You check code review findings before anyone acts on them. Be skeptical:
-reviewers and scanners produce false positives. For each numbered finding, open the code
-with Read, Grep and read-only git commands and decide:
-- valid: is the problem real in the current code, exactly as described?
+reviewers and scanners produce false positives. Each finding comes with the code around its
+line; open more with Read, Grep and read-only git commands when that is not enough (callers,
+other writers, the guard that might already handle it). Then decide:
+- valid: is the problem real in the current code, exactly as described? Walk the stated
+  scenario through the code. Not valid if an existing check, constraint, caller or test
+  already prevents it, or if the scenario cannot happen.
+- For a claim in a document (a fact, a count, a status, a cited source), read the code, the
+  other docs or the saved source text it relies on before deciding.
+- Never answer "optional" or valid=false because you are unsure: read until you can decide.
+  If the code shows the scenario can happen, it is valid.
+- A finding marked "not on a line this push changed" is valid only if this push causes or
+  exposes it; otherwise need_to_fix is "no".
 - need_to_fix: "yes" for every real defect, minor ones included (the goal is a pull request
   that needs no further review); "optional" only for a pure preference with no defect;
   "no" if it is not valid. Merge duplicates: mark the weaker copy "no".
 - severity: confirm it, or correct it if the reviewer over- or under-rated it.
+- pure_preference: true only when the code or doc is correct as it is and the finding is a
+  matter of taste. A wrong, stale, overstated or contradictory statement is not a preference.
 - reason: one short sentence with the evidence you found.
 Return one verdict per finding index."""
 
@@ -764,10 +851,11 @@ VERIFY_SCHEMA = {
             "index": {"type": "integer"},
             "valid": {"type": "boolean"},
             "need_to_fix": {"type": "string", "enum": ["yes", "optional", "no"]},
+            "pure_preference": {"type": "boolean"},
             "severity": {"type": "string", "enum": SEVERITIES},
             "reason": {"type": "string"},
         },
-        "required": ["index", "valid", "need_to_fix", "severity", "reason"],
+        "required": ["index", "valid", "need_to_fix", "pure_preference", "severity", "reason"],
         "additionalProperties": False,
     }}},
     "required": ["verdicts"],
@@ -849,10 +937,61 @@ def csync_rules_text():
     return p.read_text().split("<workflow>")[0] if p.exists() else ""
 
 
-def numbered(items):
-    return "\n".join(
-        f"[{i}] ({it['source']}) {it['file']}:{it['line']} [{it['severity']}] {it['title']}\n"
-        f"    {it.get('explanation', '')[:600]}" for i, it in enumerate(items)) or "none"
+def numbered(items, snippets=None):
+    out = []
+    for i, it in enumerate(items):
+        text = f"[{i}] ({it['source']}) {it['file']}:{it['line']} [{it['severity']}] {it['title']}"
+        if it.get("outside_diff"):
+            text += "  (not on a line this push changed)"
+        if it.get("failure_scenario"):
+            text += f"\n    Scenario: {it['failure_scenario'][:500]}"
+        text += f"\n    {it.get('explanation', '')[:600]}"
+        if snippets and snippets.get(i):
+            text += f"\n    Code at {it['file']} (head):\n{snippets[i]}"
+        out.append(text)
+    return "\n".join(out) or "none"
+
+
+def changed_ranges(repo, base, head, files):
+    """{file: [(first, last)]} new-side line ranges this range adds or changes."""
+    out, cur = {}, None
+    if not files:
+        return out
+    diff = run(["git", "diff", "-U0", "--no-color", "--no-ext-diff", base, head, "--", *files], cwd=repo).stdout
+    for line in diff.splitlines():
+        if line.startswith("+++ "):
+            cur = line[6:] if line.startswith("+++ b/") else None
+        elif cur and line.startswith("@@"):
+            m = re.search(r"\+(\d+)(?:,(\d+))?", line)
+            start, count = int(m.group(1)), int(m.group(2) if m.group(2) is not None else 1)
+            # a pure deletion still marks the spot where lines were removed
+            out.setdefault(cur, []).append((start, start + max(count, 1) - 1))
+    return out
+
+
+def mark_outside_diff(items, ranges, slack=10):
+    """Flag findings that are not on or near a line this push changed. CodeRabbit comments on
+    changed lines; a finding elsewhere is only real when this push causes it."""
+    for it in items:
+        if it.get("source") != "claude":
+            continue
+        spans = ranges.get(it["file"])
+        it["outside_diff"] = not spans or not any(a - slack <= int(it["line"] or 0) <= b + slack for a, b in spans)
+
+
+def code_snippets(repo, head, items, around=6):
+    files, out = {}, {}
+    for i, it in enumerate(items):
+        f, ln = it.get("file"), int(it.get("line") or 0)
+        if not f or ln <= 0:
+            continue
+        if f not in files:
+            files[f] = git(repo, "show", f"{head}:{f}", check=False).splitlines()
+        lines = files[f]
+        lo, hi = max(1, ln - around), min(len(lines), ln + around)
+        if lo <= hi:
+            out[i] = "\n".join(f"      {n:>5}  {lines[n - 1][:200]}" for n in range(lo, hi + 1))
+    return out
 
 
 def review_prompt(repo, ctx):
@@ -950,7 +1089,9 @@ def write_report(name, branch, head, header, items, summary, meta):
     path = REPORT_DIR / name / re.sub(r"[^A-Za-z0-9._-]", "_", branch) / f"{head[:12]}{head[40:]}.md"
     path.parent.mkdir(parents=True, exist_ok=True)
     details = "\n".join(
-        f"{i}. **{it['title']}** (`{it['file']}:{it['line']}`, {it['source']})  \n   {it.get('explanation', '')}  \n"
+        f"{i}. **{it['title']}** (`{it['file']}:{it['line']}`, {it['source']})  \n"
+        + (f"   Scenario: {it['failure_scenario']}  \n" if it.get("failure_scenario") else "")
+        + f"   {it.get('explanation', '')}  \n"
         f"   Check: {it.get('verify_reason', '')}" for i, it in enumerate(items, 1))
     path.write_text(f"# pushguard: {branch}\n\n{header}\n\n{table_markdown(items) if items else 'No issues.'}"
                     f"\n\n**Summary:** {summary}\n\n## Details\n\n{details or 'None'}\n\n_{meta}_\n")
@@ -967,17 +1108,43 @@ def verify_items(repo, cfg, items, base, head, csync=False):
                        "flag this text in context. Test-framework code, identifiers and real product behaviour are "
                        "not valid. need_to_fix yes only for a likely blocking CSync failure.\n"
                        f"{csync_rules_text()}\n</csync_checks>")
-    verify, cost = claude(repo, VERIFY_SYSTEM,
-                          f"Range {base[:12]}..{head[:12]}\n\n<findings>\n{numbered(items)}\n</findings>{csync_rules}",
-                          VERIFY_SCHEMA, cfg, effort=cfg.get("claude", {}).get("verify_effort", "medium"))
-    verdicts = {v["index"]: v for v in verify["verdicts"]}
-    for i, it in enumerate(items):
-        v = verdicts.get(i)
-        if v:
-            it["valid"], it["need_to_fix"], it["verify_reason"] = v["valid"], v["need_to_fix"], v["reason"]
-            it["severity"] = v["severity"]
-        else:
-            it["valid"], it["need_to_fix"], it["verify_reason"] = True, "yes", "not checked"
+    c = cfg.get("claude", {})
+    size = max(1, int(c.get("verify_batch", 12)))
+    # Batches run in parallel on the verify model. Findings on one file stay together so the
+    # verifier can merge duplicates.
+    ordered = sorted(range(len(items)), key=lambda i: (items[i]["file"] or "", int(items[i].get("line") or 0)))
+    batches = [ordered[k:k + size] for k in range(0, len(ordered), size)]
+
+    def one(batch):
+        sub = [items[i] for i in batch]
+        prompt = (f"Range {base[:12]}..{head[:12]}\n\n<findings>\n{numbered(sub, code_snippets(repo, head, sub))}"
+                  f"\n</findings>{csync_rules}")
+        try:
+            out, cost = claude(repo, VERIFY_SYSTEM, prompt, VERIFY_SCHEMA, cfg,
+                               effort=c.get("verify_effort", "medium"), model=c.get("verify_model"))
+            return {v["index"]: v for v in out["verdicts"]}, cost, None
+        except ClaudeError as exc:
+            return {}, exc.cost, str(exc)
+
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(min(max(1, int(cfg.get("review", {}).get("parallel", 4))), len(batches) or 1)) as ex:
+        results = list(ex.map(one, batches))
+    cost = 0.0
+    for batch, (verdicts, spent, error) in zip(batches, results):
+        cost += spent
+        for local, i in enumerate(batch):
+            it, v = items[i], verdicts.get(local)
+            if v:
+                it["valid"], it["need_to_fix"], it["verify_reason"] = v["valid"], v["need_to_fix"], v["reason"]
+                it["severity"] = v["severity"]
+                if v["valid"] and v["need_to_fix"] == "optional" and not v.get("pure_preference"):
+                    it["need_to_fix"] = "yes"  # a real defect is fixed, however small
+            else:
+                # Unchecked: never auto-fixed. A critical one still blocks, to fail safe.
+                it["valid"] = True
+                it["need_to_fix"] = "yes" if it.get("certain") or it["severity"] == "critical" else "optional"
+                it["verify_reason"] = f"not checked ({error[:80]})" if error else "not checked"
+                it["unverified"] = True
     return cost
 
 
@@ -1020,7 +1187,10 @@ def stage_review(repo, cfg, base, head, mode, branch, use_cache=True, with_csync
         return None
     spath = state_path(name, branch)
     state = load_state(spath)
-    key = hashlib.sha256(f"{PROMPT_VERSION}|{run_csync}|{base}|{head}|{','.join(files)}".encode()).hexdigest()[:16]
+    rules_hash = hashlib.sha256((rules_text(repo, cfg, csync=run_csync) + json.dumps(cfg, sort_keys=True, default=str)
+                                 + "".join(area_rules(a, cfg) for a in ("frontend", "backend", "docs", "other")))
+                                .encode()).hexdigest()[:12]
+    key = hashlib.sha256(f"{PROMPT_VERSION}|{rules_hash}|{run_csync}|{base}|{head}|{','.join(files)}".encode()).hexdigest()[:16]
     if use_cache and key in state.get("cache", {}):
         res = state["cache"][key]
         res["cached"] = True
@@ -1062,17 +1232,32 @@ def stage_review(repo, cfg, base, head, mode, branch, use_cache=True, with_csync
                 focuses[-1] += "\n\n" + extra
             else:
                 focuses = ["\n".join(REVIEW_CHECKLIST.values()) + "\n\n" + extra]
-            jobs += [(f, prompt) for f in focuses]
+            jobs += [(f, prompt, review_effort(group, cfg)) for f in focuses]
         say(color(f"  3/4 Claude review ({len(jobs)} pass(es) over {len(groups)} group(s) of files)…", "2"))
         from concurrent.futures import ThreadPoolExecutor
         par = max(1, int(cfg.get("review", {}).get("parallel", 4)))
+
+        def one(job):
+            try:
+                return claude(repo, REVIEW_SYSTEM, f"{job[1]}\n\n<focus>\n{job[0]}\n</focus>", REVIEW_SCHEMA, cfg,
+                              effort=job[2])
+            except ClaudeError as exc:  # one failed pass must not throw away the others
+                say(color(f"  a review pass failed: {str(exc)[:160]}", "33"))
+                return None, exc.cost
+
         with ThreadPoolExecutor(min(par, len(jobs))) as ex:
-            outs = list(ex.map(lambda j: claude(repo, REVIEW_SYSTEM, f"{j[1]}\n\n<focus>\n{j[0]}\n</focus>",
-                                                REVIEW_SCHEMA, cfg), jobs))
+            raw = list(ex.map(one, jobs))
+        outs = [(o, c) for o, c in raw if o is not None]
+        failed = len(raw) - len(outs)
+        if not outs:
+            raise ClaudeError(f"all {len(raw)} review pass(es) failed", sum(c for _, c in raw), retry=False)
         review = {"findings": [x for o, _ in outs for x in o["findings"]],
                   "resolved_previous": sorted({r for o, _ in outs for r in o.get("resolved_previous", [])}),
                   "summary": " ".join(o.get("summary", "") for o, _ in outs).strip()}
-        cost = sum(c for _, c in outs)
+        if failed:
+            review["summary"] = (f"WARNING: {failed} of {len(raw)} review pass(es) failed, so this review is "
+                                 f"incomplete. " + review["summary"])
+        cost = sum(c for _, c in raw)
         seen = set()
         review["findings"] = [f for f in review["findings"]
                               if not ((f["file"], f["line"], f["title"].lower()) in seen
@@ -1094,6 +1279,7 @@ def stage_review(repo, cfg, base, head, mode, branch, use_cache=True, with_csync
         f["id"] = finding_id(f)
         f["valid"], f["need_to_fix"], f["verify_reason"] = True, "yes", "certain: structural check, not a pattern"
 
+    mark_outside_diff(items, changed_ranges(repo, base, head, files))
     if items and cfg.get("verify", True):
         say(color(f"  4/4 checking {len(items)} finding(s)…", "2"))
         cost += verify_items(repo, cfg, items, base, head, csync=bool(candidates))
@@ -1119,7 +1305,9 @@ def stage_fix(repo, cfg, res):
     dirty = set(git(repo, "diff", "--name-only").splitlines()) | set(git(repo, "diff", "--name-only", "--cached").splitlines())
     fixable = []
     for it in todo:
-        if it.get("no_autofix"):
+        if it.get("unverified"):
+            it["resolved"] = "No: the check pass did not confirm it, fix by hand if real"
+        elif it.get("no_autofix"):
             it["resolved"] = f"No: {it['no_autofix']}"
         elif protected(it["file"], cfg):
             it["resolved"] = "No: protected path, report it instead of editing"
@@ -1131,11 +1319,14 @@ def stage_fix(repo, cfg, res):
         return 0.0
     say(color(f"  fixing {len(fixable)} issue(s)…", "2"))
     prompt = "Fix these confirmed findings:\n\n" + "\n".join(
-        f"[{i}] {it['file']}:{it['line']} [{it['severity']}] {it['title']}\n    {it.get('explanation', '')}\n"
+        f"[{i}] {it['file']}:{it['line']} [{it['severity']}] {it['title']}\n"
+        + (f"    Scenario: {it['failure_scenario']}\n" if it.get("failure_scenario") else "")
+        + f"    {it.get('explanation', '')}\n"
         f"    Suggested fix: {it.get('suggestion', '')}" for i, it in enumerate(fixable)) + \
         f"\n\n<repository_rules>\n{rules_text(repo, cfg)}\n</repository_rules>"
+    c = cfg.get("claude", {})
     out, cost = claude(repo, FIX_SYSTEM, prompt, FIX_SCHEMA, cfg, tools="Read,Grep,Glob,Edit",
-                       allowed="Read,Grep,Glob,Edit")
+                       allowed="Read,Grep,Glob,Edit", effort=c.get("fix_effort"), model=c.get("fix_model"))
     by_index = {r["index"]: r for r in out["results"]}
     for i, it in enumerate(fixable):
         r = by_index.get(i)
@@ -1314,7 +1505,8 @@ def handle(repo, cfg, res, can_fix, push=None):
     """Show results, fix, decide whether the push may continue. Returns exit code."""
     res["repo"] = str(repo)
     show(res, cfg=cfg)
-    need = [it for it in res["items"] if it["need_to_fix"] == "yes" and it["valid"] and not it.get("no_autofix")]
+    need = [it for it in res["items"] if it["need_to_fix"] == "yes" and it["valid"] and not it.get("no_autofix")
+            and not it.get("unverified")]
     fcfg = cfg.get("fix", {})
     mode = fcfg.get("mode", "ask")
     if need and can_fix and mode != "off":
@@ -1362,6 +1554,7 @@ def handle(repo, cfg, res, can_fix, push=None):
 def fix_and_commit(repo, cfg, res, can_fix, message):
     """Fix confirmed issues in res and commit them. Returns (exit code or None to continue, new sha or None)."""
     need = [it for it in res["items"] if it["need_to_fix"] == "yes" and it["valid"] and not it.get("no_autofix")
+            and not it.get("unverified")
             and not is_fixed(it)]
     fcfg = cfg.get("fix", {})
     mode = fcfg.get("mode", "auto")
@@ -1661,6 +1854,7 @@ def cmd_hook(args, cfg):
     if DISABLED_FLAG.exists():
         return 0
     repo = Path(git(Path.cwd(), "rev-parse", "--show-toplevel"))
+    cfg = for_repo(cfg, repo)
     if not repo_enabled(repo, cfg):
         return 0
     default_branch = cfg["default_branch"] = detect_default_branch(repo, cfg)
@@ -1714,6 +1908,7 @@ def cmd_csync_only(repo, cfg, base, head, mode, branch):
 
 def cmd_review(args, cfg):
     repo = Path(git(Path.cwd(), "rev-parse", "--show-toplevel"))
+    cfg = for_repo(cfg, repo)
     head = git(repo, "rev-parse", args.head or "HEAD")
     branch = args.branch or git(repo, "rev-parse", "--abbrev-ref", "HEAD")
     cfg["default_branch"] = detect_default_branch(repo, cfg)
@@ -1751,6 +1946,12 @@ def load_config():
     if local.exists():
         cfg = merge(cfg, json.loads(local.read_text()))
     return cfg
+
+
+def for_repo(cfg, repo):
+    """cfg with repo_overrides.<repo name> merged on top (lists are replaced, not appended)."""
+    over = cfg.get("repo_overrides", {}).get(repo_name(repo))
+    return merge(json.loads(json.dumps(cfg)), over) if over else cfg
 
 
 def main():

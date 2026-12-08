@@ -81,13 +81,23 @@ Open a new terminal and restart VS Code. Every `git push` in every repo is now r
      migrations for existing databases
    - docs: stale facts, broken links, trackers out of sync
 
-   It reports only bugs it can point to in the code.
+   It traces each change the way the review comments it learned from were found: the
+   normal path, then a second actor (a pending save, a failed request, a second request,
+   a future effective date, the bulk or approval path), then the callers, other writers
+   and docs outside the diff. It keeps a finding only when it can write a concrete
+   failure scenario (inputs, steps, wrong result), and titles it as the failure.
 2. **Severity, as defined in its instructions:**
    - **critical:** breaks production, loses or corrupts data, or leaks secrets
    - **major:** wrong behaviour or wrong data on a normal path
    - **minor:** an edge case, a misleading doc or test, or a low-impact defect
-3. **Verify:** a second Claude call re-opens the code for every finding. It drops false
-   ones and corrects a wrong severity.
+3. **Verify:** a second, cheaper model checks every finding in parallel batches, with the
+   code around each line in front of it. It walks the scenario, drops false ones, drops
+   findings away from the changed lines unless this push causes them, and corrects a wrong
+   severity. A finding it could not check is never auto-fixed (a critical one still asks
+   "Push anyway?").
+
+A Claude call that times out or returns no result is retried once. If one review pass
+still fails, the others are kept and the summary says the review is incomplete.
 
 Severity is Claude's judgment against those definitions, so it can vary between runs. Only
 the scanners (gitleaks, semgrep, bandit) give the same answer every time.
@@ -127,7 +137,13 @@ gitignored), so `git pull` never conflicts with them.
 | `block_on` | `["critical"]` | Severities that ask "Push anyway?" when they could not be fixed |
 | `block_on_secrets` | `true` | A gitleaks hit asks "Push anyway?" (secrets are never auto-fixed) |
 | `fail_open` | `true` | If pushguard itself errors, the push still goes ahead |
-| `claude.effort` / `verify_effort` | `high` / `medium` | Depth of the review and of the verify pass |
+| `claude.effort` / `verify_effort` / `fix_effort` | `high` / `medium` / `medium` | Depth of the review, the verify pass and the fix |
+| `claude.model` / `verify_model` / `fix_model` | your default / `sonnet` / your default | Model for each stage |
+| `claude.fallback_model` | `sonnet` | Used when the main model is overloaded |
+| `claude.retries` | `1` | Retries for a failed call (not for one that hit its budget) |
+| `claude.verify_batch` | `12` | Findings per verify call; batches run in parallel |
+| `review.docs_effort` | same as `claude.effort` | Effort for a group of only docs files (`medium` saves ~10% on docs pushes but missed findings in testing) |
+| `repo_overrides.<repo>` | none | Settings for one repo, merged over the rest (lists replace) |
 | `claude.max_budget_usd` | `3` | Cost cap for each Claude call |
 | `scanners.*` | `true` | Run gitleaks, semgrep, bandit when installed |
 | `coderabbit_watch.enabled` | `true` | Notify when CodeRabbit reviews the pushed commit |
@@ -153,6 +169,18 @@ Accuracy was measured against CodeRabbit's first-round comments on 6 PRs that we
 used for tuning:
 - **With project-specific question lists:** about 59% of CodeRabbit's Majors.
 - **With only the general lists:** 44 to 47%.
+
+Re-measured 2026-12-08 on two more PRs (one backend and docs, 35 files; one docs only,
+11 files), old prompt against the current one, at the commit CodeRabbit first reviewed:
+
+| | Old | Current |
+|---|---|---|
+| CodeRabbit Majors caught | 0 of 2 | 2 of 2 |
+| All CodeRabbit comments matched | about 4.5 of 25 | about 7.5 of 25 |
+| Cost for both PRs | $7.78 | $5.33 |
+
+Most of what it still misses are research-doc nits (save the source text, keep a question
+open, unique ids). Two PRs is a small sample: treat these numbers as a direction.
 
 It is a strong fallback when CodeRabbit is rate limited, not a replacement. It has not been
 measured on other projects.
