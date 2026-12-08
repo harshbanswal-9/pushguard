@@ -303,7 +303,7 @@ def doc_checks(repo, base, head, files, cfg):
             tree["all"].add(d)
     for f in docs:
         new = dict(added.get(f, []))
-        missing_cites, unsaved_cites = [], []
+        missing_cites, unsaved_cites, missing_paths = [], [], []
         if not new:
             continue
         lines = git(repo, "show", f"{head}:{f}", check=False).splitlines()
@@ -351,10 +351,7 @@ def doc_checks(repo, base, head, files, cfg):
                 if any(ch in target for ch in "*<{$") or ".." in target.lstrip("./") or target.startswith(("/", "http")):
                     continue
                 if not path_exists(tree, f, target):
-                    out.append(doc_item(f, n, f"Cited path {target} does not exist in this commit",
-                                        f"The document points at {target}, which is not in the repository "
-                                        f"(also checked relative to {os.path.dirname(f) or '.'}).",
-                                        "Correct the path or drop the reference.", certain=False))
+                    missing_paths.append((n, target))
             for rx, idx in cites:
                 for m in rx.finditer(text):
                     key = m.group(1)
@@ -384,6 +381,14 @@ def doc_checks(repo, base, head, files, cfg):
                                 f"matching {idx_names} lists, so their text was never saved and the claims cannot "
                                 f"be checked. First: {keys[0][:90]}",
                                 "Log each source (and save its text) or cite one that is logged."))
+        if missing_paths:  # one finding per file: verify reads them together (often evidence kept outside the repo)
+            shown = "; ".join(f"line {n}: {t}" for n, t in missing_paths[:10])
+            out.append(doc_item(f, missing_paths[0][0],
+                                f"{len(missing_paths)} cited path(s) are not in this commit",
+                                f"The document points at files the repository does not have (also checked "
+                                f"relative to {os.path.dirname(f) or '.'} and as path tails): {shown}",
+                                "Correct each path, or say where the file lives if it is kept outside the "
+                                "repository on purpose.", certain=False))
         if unsaved_cites:
             out.append(doc_item(f, unsaved_cites[0][0],
                                 f"{len(unsaved_cites)} citation(s) rely on sources whose text was not saved",
