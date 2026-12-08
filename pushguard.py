@@ -31,7 +31,7 @@ CONFIG_PATH = HOME_DIR / "config.json"
 STATE_DIR = Path(os.environ.get("PUSHGUARD_STATE_DIR") or os.environ.get("AI_REVIEWER_STATE_DIR") or HOME_DIR / ".state")
 REPORT_DIR = Path(os.environ.get("PUSHGUARD_REPORT_DIR") or os.environ.get("AI_REVIEWER_REPORT_DIR") or HOME_DIR / "reports")
 ZERO = "0" * 40
-PROMPT_VERSION = "8"
+PROMPT_VERSION = "9"
 SEVERITIES = ["critical", "major", "minor"]
 CATEGORIES = ["bug", "security", "csync", "repo-rule", "performance", "other"]
 
@@ -226,6 +226,178 @@ def run_scanners(repo, base, head, files, cfg):
                 status[name] = note or f"{len(res)} hit(s)"
                 findings += res or []
     return findings, status
+
+
+# ----------------------------------------------------------------- doc checks (no Claude)
+# Pattern checks on the Markdown lines a push adds. Facts a script can settle (a table row
+# with the wrong number of cells, an id defined twice, a path that does not exist, an
+# absolute local path, a citation missing from its index) need no Claude call. Wording
+# checks ("confirmed" with no source) are only candidates for the verify pass.
+
+DOC_ID = r"[A-Z]{1,4}-?\d{1,4}[a-z]?"
+LOCAL_PATH = re.compile(r"(?<![\w.])(/Users/[^\s`)\]]+|/home/[a-z][^\s`)\]]*|[A-Za-z]:\\\\Users\\\\[^\s`]+|file://\S+)")
+CODE_PATH = re.compile(r"`((?:\.{0,2}/)?[\w-]+(?:/[\w.@-]+)*/[\w@-]+\.[A-Za-z]{1,5})(?::\d+(?:-\d+)?)?`")
+MD_LINK = re.compile(r"(?<!!)\[[^\]]*\]\(([^)\s]+)\)")
+SETTLED = r"\b(confirmed|settled|verified|proven)\b"
+UNSETTLED = re.compile(r"\b(un(confirmed|settled|verified)|not (yet )?(confirmed|settled|verified)|to be (confirmed|verified)|tbc|open question)\b", re.I)
+
+
+def table_cells(line):
+    """Cells of a Markdown table row; pipes inside `code` and escaped pipes do not split."""
+    text = re.sub(r"`[^`]*`", lambda m: "x" * len(m.group(0)), line.replace("\\|", "xx")).strip()
+    if not text.startswith("|"):
+        return None
+    text = text[1:]
+    if text.endswith("|"):
+        text = text[:-1]
+    return text.split("|")
+
+
+def doc_item(file, line, title, explanation, suggestion, certain=True):
+    return {"source": "doc-check", "severity": "minor", "category": "other", "file": file, "line": line,
+            "title": title, "explanation": explanation, "suggestion": suggestion, "doc_certain": certain,
+            "failure_scenario": explanation}
+
+
+def path_exists(tree, doc, target):
+    """Is `target` a file or folder of the commit, read relative to the doc, to the repo root,
+    or as the tail of a longer path (docs often drop a leading backend/ or docs/research/)?"""
+    target = target.split("#")[0].split("?")[0].rstrip("/")
+    if not target:
+        return True
+    rel = os.path.normpath(os.path.join(os.path.dirname(doc), target))
+    plain = os.path.normpath(target[2:] if target.startswith("./") else target) if not target.startswith("..") else rel
+    if rel in tree["all"] or plain in tree["all"]:
+        return True
+    tail = "/" + plain
+    if any(p.endswith(tail) for p in tree["all"]):
+        return True
+    # a gitignored path (raw downloads, build output) is absent on purpose
+    return any(run(["git", "check-ignore", "-q", "--no-index", t], cwd=tree["repo"], check=False).returncode == 0
+               for t in {rel, plain} if not t.startswith(".."))
+
+
+def doc_checks(repo, base, head, files, cfg):
+    dc = cfg.get("doc_checks", {})
+    if not dc.get("enabled", True):
+        return []
+    globs = dc.get("globs", ["*.md", "*.mdx"])
+    docs = [f for f in files if any(fnmatch.fnmatch(f, g) for g in globs)]
+    if not docs:
+        return []
+    added = added_lines(repo, base, head, docs)
+    id_re = dc.get("id_pattern", DOC_ID)
+    defs = [re.compile(rf"^\s*#+\s*\**({id_re})\b"), re.compile(rf"^\s*\|\s*\**({id_re})\**\s*\|"),
+            re.compile(rf"^\s*[-*]\s+\*\*({id_re})\b")]
+    cites = [(re.compile(c["pattern"]), c.get("index_files", [])) for c in dc.get("citations", [])]
+    unsaved = re.compile(dc["unsaved_pattern"], re.I) if dc.get("unsaved_pattern") else None
+    index_text = {}
+    settled = re.compile(dc.get("settled_pattern", SETTLED), re.I)
+    source_mark = re.compile(dc.get("source_pattern", r"\[[a-z]+:[^\]]+\]|\]\(|https?://|`[^`]+/[^`]+`"))
+    out = []
+    listing = run(["git", "ls-tree", "-r", "--name-only", head], cwd=repo).stdout.splitlines()
+    tree = {"files": listing, "all": set(listing) | {os.path.dirname(x) for x in listing}, "repo": repo}
+    for d in list(tree["all"]):
+        while d:
+            d = os.path.dirname(d)
+            tree["all"].add(d)
+    for f in docs:
+        new = dict(added.get(f, []))
+        missing_cites, unsaved_cites = [], []
+        if not new:
+            continue
+        lines = git(repo, "show", f"{head}:{f}", check=False).splitlines()
+        # Tables: every row has the header's number of cells; ids in the first cell are unique.
+        header, seen_ids, in_code, table_no = None, {}, False, 0
+        for n, text in enumerate(lines, 1):
+            if text.lstrip().startswith("```"):
+                in_code = not in_code
+            if in_code:
+                continue
+            cells = table_cells(text)
+            if cells is None:
+                header = None  # row ids: certain within one table, a candidate across tables
+                if text.startswith("#"):
+                    seen_ids = {k: v for k, v in seen_ids.items() if v[1] != "item"}
+                table_no += 1
+            elif header is None:
+                header = len(cells)
+            elif n in new and not re.fullmatch(r"\s*:?-{2,}:?\s*", cells[0] or "") and len(cells) != header:
+                out.append(doc_item(f, n, f"Table row has {len(cells)} cells but the header has {header}",
+                                    "The row renders shifted or cut off, so values appear under the wrong column.",
+                                    "Fill or merge the cells so the row matches the header."))
+            for kind, rx in zip(("heading", "row", "item"), defs):
+                m = rx.match(text)
+                if not m:
+                    continue
+                # An index table row and its detail heading share an id on purpose: only
+                # definitions of the same kind (two headings, two rows, two items) clash.
+                key, prev = m.group(1), seen_ids.get((kind, m.group(1)))
+                if prev and (n in new or prev[0] in new):
+                    # same table or same section list: settled; headings or two tables: verify reads it
+                    same = (kind == "row" and prev[2] == table_no) or kind == "item"
+                    out.append(doc_item(f, n, f"Id {key} is defined twice in this file",
+                                        f"{key} is also defined at line {prev[0]}; references to it "
+                                        f"become ambiguous.", "Give the new entry its own id.", certain=same))
+                seen_ids.setdefault((kind, key), (n, kind, table_no))
+        for n, text in sorted(new.items()):
+            m = LOCAL_PATH.search(text)
+            if m:
+                out.append(doc_item(f, n, "Absolute local path in a document",
+                                    f"`{m.group(1)[:60]}` only exists on one machine; other readers cannot open it.",
+                                    "Use a repository-relative path."))
+            for target in [m.group(1) for m in CODE_PATH.finditer(text)] + \
+                          [m.group(1) for m in MD_LINK.finditer(text) if not re.match(r"[a-z]+:|#|mailto:", m.group(1))]:
+                if any(ch in target for ch in "*<{$") or ".." in target.lstrip("./") or target.startswith(("/", "http")):
+                    continue
+                if not path_exists(tree, f, target):
+                    out.append(doc_item(f, n, f"Cited path {target} does not exist in this commit",
+                                        f"The document points at {target}, which is not in the repository "
+                                        f"(also checked relative to {os.path.dirname(f) or '.'}).",
+                                        "Correct the path or drop the reference.", certain=False))
+            for rx, idx in cites:
+                for m in rx.finditer(text):
+                    key = m.group(1)
+                    texts = index_text.get(tuple(idx))
+                    if texts is None:
+                        texts = index_text[tuple(idx)] = [git(repo, "show", f"{head}:{p}", check=False)
+                                                          for p in tree["files"]
+                                                          if any(fnmatch.fnmatch(p, pat) for pat in idx)]
+                    rows = [ln for t in texts for ln in t.splitlines() if key.rstrip("/") in ln]
+                    if idx and not rows:
+                        missing_cites.append((n, key))
+                    elif rows and unsaved and all(unsaved.search(r) for r in rows):
+                        unsaved_cites.append((n, key))
+            if settled.search(text) and not UNSETTLED.search(text) and not source_mark.search(text) \
+                    and not text.lstrip().startswith(("#", "<!--")) \
+                    and not re.search(dc.get("settled_pattern", SETTLED) + r"\**\s*:", text, re.I):  # a label
+                out.append(doc_item(f, n, "Stated as settled with no source on the line",
+                                    f"The line says \"{settled.search(text).group(0)}\" but cites nothing, so a "
+                                    f"reader cannot tell what settled it.",
+                                    "Cite the source, or keep the point open (unconfirmed).", certain=False))
+        if missing_cites:
+            keys = sorted({k for _, k in missing_cites})
+            idx_names = ", ".join(i for _, ix in cites for i in ix)
+            out.append(doc_item(f, missing_cites[0][0],
+                                f"{len(keys)} cited source(s) have no entry in the source log",
+                                f"Lines {', '.join(str(n) for n, _ in missing_cites[:8])} cite sources that no file "
+                                f"matching {idx_names} lists, so their text was never saved and the claims cannot "
+                                f"be checked. First: {keys[0][:90]}",
+                                "Log each source (and save its text) or cite one that is logged."))
+        if unsaved_cites:
+            out.append(doc_item(f, unsaved_cites[0][0],
+                                f"{len(unsaved_cites)} citation(s) rely on sources whose text was not saved",
+                                f"Lines {', '.join(str(n) for n, _ in unsaved_cites[:8])} cite sources the log lists "
+                                f"without saved text, so the claims cannot be checked against what the source said. "
+                                f"First: {unsaved_cites[0][1][:90]}",
+                                "Save the source text and update the log, or mark these claims unconfirmed."))
+    seen, uniq = set(), []
+    for it in out:
+        k = (it["file"], it["line"], it["title"])
+        if k not in seen:
+            seen.add(k)
+            uniq.append(it)
+    return uniq[:int(dc.get("max_findings", 40))]
 
 
 # ----------------------------------------------------------------- CSync pre-push checks
@@ -661,12 +833,27 @@ How to work (this is how the review comments this repository acts on were found)
    describe the changed behaviour. Many real defects sit where the diff meets unchanged code.
 4. Ask the checklist questions in <focus> of each changed unit.
 5. Keep a finding only if you can state a concrete failure_scenario: the inputs or state,
-   the steps, and the wrong result (for example: "an employee with a pending job change
-   edits pay rate; Save sends the old rate; the approved change overwrites the edit").
+   the steps, and the wrong result (for example: "two users open the same record; the
+   second Save sends the version it loaded; the first user's change is lost").
    If you cannot write one from the code you read, drop it.
 
-Title each finding as the failure, in one sentence ("Undo can corrupt pay lines when the
-pay group changes after Start"), not as an instruction. Point file and line at the changed
+Ways of looking that find what a line-by-line read misses:
+- Contradiction: set every new statement (doc, comment, schema description, UI text,
+  test name) against the code that implements it and against older statements in the
+  same file. A claim the code does not keep, or an older line the change made stale, is
+  a defect.
+- Invariants: for every row the change writes, seeds or generates, list the rules the
+  app enforces on that kind of row elsewhere (uniqueness, type or kind, date order,
+  required links, status matching its timestamps) and check each one holds.
+- Siblings: when the change guards or fixes one path, find the paths that do the same
+  job (another component, entry point, mode, caller or menu) and check they got it too.
+- Lifecycle: list every state an item can reach (new, pending, approved, rejected,
+  cancelled, expired, deleted, reverted) and check the change handles each one.
+- The user's way out: after every new disabled, hidden, required or read-only state,
+  check the user can still finish, clear or undo what they started.
+
+Title each finding as the failure, in one sentence ("Retrying a failed import creates
+duplicate rows"), not as an instruction. Point file and line at the changed
 line that causes it. Do not report pure style, formatting or naming taste, or anything ruff,
 mypy, eslint or tsc enforce. Do not repeat a scanner finding you are given.
 
@@ -720,9 +907,8 @@ F6. Lists and search: does search or selection cover every page, not only the fi
 F7. Values: units, time zones, formats and labels match what the backend returns and what the
     user's settings say; read-only views use the same formatting as editable ones.
 F8. Forms built from configuration or loaded data: can Save run before the configuration,
-    lookups or definitions have loaded, or after they failed? Can a required field be hidden
-    or disabled so Save can never succeed? Does changing a parent field (location, job,
-    country, unit) clear or re-validate the children that depended on it?
+    lookups or definitions have loaded, or after they failed? Does changing a parent field
+    clear or re-validate the child fields whose options depended on it?
 F9. Partial edit forms: does saving send fields the form does not show, so they are dropped
     or reset? Does a value the user typed survive a step change, a refetch or a default
     recomputation?
@@ -747,8 +933,8 @@ B8. Tests: fixed dates that will expire, missing cleanup, global settings not re
     tests that pass or fail depending on which module ran first.
 B9. Approval and pending work: when a request waits for approval, is the stored payload still
     valid when it is approved (a later edit, a changed threshold or approver, a duplicate
-    pick, a decided step)? Can another path (a different id, a life event, a bulk action)
-    skip the approval? Is a denied or cancelled item still blocking a resubmission?
+    pick, a decided step)? Can another entry point (a different id, a related event, a
+    bulk or import action) skip the approval?
 B10. Future-dated and effective-dated changes: is a change with a future effective date
     applied now, or a pending change expired, overwritten or blanked by another save?
 B11. Sensitive data: are account numbers, SSNs or tokens stored in request payloads, logs,
@@ -767,6 +953,39 @@ D8. Are new ids, decision numbers and headings unique? Is a "next step" or statu
 }
 
 
+SEED_CHECKLIST = """For every changed seed, fixture or demo-data script, ask:
+S1. Invariants: find where the app validates or writes this kind of row (service, model
+    constraint, form rule) and check every seeded row obeys each rule: one holder per
+    unique slot, matching type or kind, start before end, status consistent with its
+    timestamps and with the rows it points at.
+S2. Lookups: does a query or check filter on every column that tells rows apart (kind,
+    type, status, date), or could it match a row of another kind?
+S3. Cross-table agreement: do approvals, requests, audit and history rows agree with the
+    base rows they describe (an approved or completed item really has what it approved;
+    a summary or total matches its detail rows)?
+S4. Dates: relative to the anchor date or fixed? Is anything effective, visible or
+    submitted before the event it depends on? Are ordered timestamps in order?
+S5. Picks: can random, adjacent or round-robin picks produce duplicates, overlaps or a
+    row for someone with nothing to attach it to? Is the result deterministic?
+S6. Re-runs and resets: does a second run duplicate rows, and does a reset survive a
+    missing optional row (no assignment, no schedule, no balance) instead of aborting?"""
+
+
+def is_seed(path, cfg):
+    globs = cfg.get("review", {}).get("seed_globs", ["*seed*", "*fixture*", "*/seeds/*", "*/fixtures/*", "*demo_data*"])
+    return any(fnmatch.fnmatch(path.lower(), g) for g in globs)
+
+
+def learned_files(area, cfg):
+    """Pattern files `pushguard learn` wrote for this repo and area (rules/local by default)."""
+    name = cfg.get("_repo")
+    if not name:
+        return []
+    d = HOME_DIR / cfg.get("learn", {}).get("rules_dir", "rules/local")
+    p = d / f"learned_{name}_{area}_auto.md"
+    return [p] if p.exists() else []
+
+
 def file_area(path, cfg):
     for area, spec in cfg.get("review", {}).get("areas", {}).items():
         if any(fnmatch.fnmatch(path, g) for g in spec.get("globs", [])):
@@ -777,8 +996,9 @@ def file_area(path, cfg):
 def area_rules(area, cfg):
     """The built-in questions for an area plus the project's own pattern lists for it."""
     parts = [AREA_CHECKLIST.get(area, "")]
-    for name in cfg.get("review", {}).get("areas", {}).get(area, {}).get("rules_files", []):
-        p = Path(name) if Path(name).is_absolute() else HOME_DIR / name
+    names = cfg.get("review", {}).get("areas", {}).get(area, {}).get("rules_files", [])
+    paths = [Path(n) if Path(n).is_absolute() else HOME_DIR / n for n in names] + learned_files(area, cfg)
+    for p in paths:
         if p.exists():
             parts.append(f"Defect patterns this repository has had before ({area}). Use them as questions to "
                          f"ask of the new code; report only what the code really does:\n{p.read_text()}")
@@ -1001,11 +1221,7 @@ def review_prompt(repo, ctx):
     if ctx["omitted"]:
         omitted = ("\nLeft out of the diff for size; inspect with "
                    f"`git diff {ctx['base'][:12]} {ctx['head'][:12]} -- <file>`:\n" + "\n".join(ctx["omitted"]))
-    return f"""<repository_rules>
-{ctx['rules']}
-</repository_rules>
-
-Review mode: {ctx['mode']}
+    return f"""Review mode: {ctx['mode']}
 Range: {ctx['base'][:12]}..{ctx['head'][:12]} on branch {ctx['branch']}
 
 <commits>
@@ -1179,6 +1395,7 @@ def csync_round(repo, cfg, base, head, branch, mode):
 def stage_review(repo, cfg, base, head, mode, branch, use_cache=True, with_csync=True):
     """Review + verify. Returns a result dict, or None when there is nothing to review."""
     name = repo_name(repo)
+    cfg = dict(cfg, _repo=name)
     default_branch = cfg.get("default_branch", "origin/main")
     files = reviewable_files(repo, base, head, default_branch, load_excludes(repo, cfg))
     run_csync = with_csync and csync_on(repo, cfg)
@@ -1204,9 +1421,14 @@ def stage_review(repo, cfg, base, head, mode, branch, use_cache=True, with_csync
         candidates, certain, csync_info = stage_csync(repo, cfg, base, head, default_branch)
     say(color("  2/4 scanners…", "2"))
     scanner, scanner_status = run_scanners(repo, base, head, files, cfg) if files else ([], {})
+    docs_found = doc_checks(repo, base, head, files, cfg) if files else []
+    if cfg.get("doc_checks", {}).get("enabled", True):
+        scanner_status["doc checks"] = f"{len(docs_found)} hit(s)"
+    doc_facts = [d for d in docs_found if d["doc_certain"]]
+    scanner += [d for d in docs_found if not d["doc_certain"]]  # wording hits go to verify
     commits = git(repo, "log", "--no-merges", "--format=%h %s", f"{base}..{head}") or "(merge only)"
     ctx = {"cfg": cfg, "mode": mode, "base": base, "head": head, "branch": branch, "commits": commits,
-           "rules": rules_text(repo, cfg, csync=run_csync), "scanner": scanner + candidates + certain,
+           "rules": rules_text(repo, cfg, csync=run_csync), "scanner": scanner + candidates + certain + doc_facts,
            "previous": state.get("open_findings", [])}
 
     review, cost = {"findings": [], "resolved_previous": [], "summary": "Only CSync checks ran (no reviewable code)."}, 0.0
@@ -1221,6 +1443,8 @@ def stage_review(repo, cfg, base, head, mode, branch, use_cache=True, with_csync
         for group in groups:
             areas = sorted({file_area(f, cfg) for f in group})
             extra = "\n\n".join(area_rules(a, cfg) for a in areas)
+            if any(is_seed(f, cfg) for f in group):
+                extra += "\n\n" + SEED_CHECKLIST
             diff, omitted = build_diff(repo, base, head, group, max_chars)
             others = [f for f in files if f not in group]
             note = ("" if not others else "\n\nOther files in this push are reviewed in separate passes. Read them "
@@ -1236,10 +1460,13 @@ def stage_review(repo, cfg, base, head, mode, branch, use_cache=True, with_csync
         say(color(f"  3/4 Claude review ({len(jobs)} pass(es) over {len(groups)} group(s) of files)…", "2"))
         from concurrent.futures import ThreadPoolExecutor
         par = max(1, int(cfg.get("review", {}).get("parallel", 4)))
+        # The repo rules are the same for every pass, so they sit in the system prompt: the
+        # passes then share one cached prefix instead of each caching its own copy.
+        review_system = f"{REVIEW_SYSTEM}\n\n<repository_rules>\n{ctx['rules']}\n</repository_rules>"
 
         def one(job):
             try:
-                return claude(repo, REVIEW_SYSTEM, f"{job[1]}\n\n<focus>\n{job[0]}\n</focus>", REVIEW_SCHEMA, cfg,
+                return claude(repo, review_system, f"{job[1]}\n\n<focus>\n{job[0]}\n</focus>", REVIEW_SCHEMA, cfg,
                               effort=job[2])
             except ClaudeError as exc:  # one failed pass must not throw away the others
                 say(color(f"  a review pass failed: {str(exc)[:160]}", "33"))
@@ -1278,12 +1505,15 @@ def stage_review(repo, cfg, base, head, mode, branch, use_cache=True, with_csync
     for f in certain:
         f["id"] = finding_id(f)
         f["valid"], f["need_to_fix"], f["verify_reason"] = True, "yes", "certain: structural check, not a pattern"
+    for f in doc_facts:
+        f["id"] = finding_id(f)
+        f["valid"], f["need_to_fix"], f["verify_reason"] = True, "yes", "doc check: settled by the file itself"
 
     mark_outside_diff(items, changed_ranges(repo, base, head, files))
     if items and cfg.get("verify", True):
         say(color(f"  4/4 checking {len(items)} finding(s)…", "2"))
         cost += verify_items(repo, cfg, items, base, head, csync=bool(candidates))
-    items = finish_items(items + certain)
+    items = finish_items(items + certain + doc_facts)
 
     res = {"name": name, "branch": branch, "base": base, "head": head, "mode": mode, "files": files,
            "items": items, "summary": review.get("summary", ""), "scanner_status": scanner_status,
@@ -1741,9 +1971,361 @@ def cmd_watch(args, cfg):
             continue
         path, n, summary = summarize_coderabbit(repo, slug, pr, args.sha, args.branch, mine)
         notify("CodeRabbit", f"PR #{pr}: {n} comment(s) on {args.sha[:9]} ({summary}). Report: {path.name}")
+        try:
+            line = learn_from_review(repo, for_repo(cfg, repo), slug, pr, args.sha, args.branch)
+            if line:
+                say(f"learn: {line}")
+        except Exception as exc:  # learning is a bonus; never fail the watch for it
+            say(f"learn skipped: {exc}")
         return 0
     notify("CodeRabbit", f"PR #{pr}: no CodeRabbit review of {args.sha[:9]} after "
                          f"{cr.get('timeout_minutes', 30)} min.")
+    return 0
+
+
+# ----------------------------------------------------------------- learning from CodeRabbit
+# After CodeRabbit reviews a push, compare its comments with pushguard's own findings for
+# that commit and log the ones pushguard missed. `pushguard learn` (or the watch, once
+# enough misses are waiting) turns the misses into general review questions: the kind of
+# defect and the way of looking that finds it, never the comment itself. The questions go
+# to rules/local/learned_<repo>_<area>_auto.md; the raw comment text is deleted once used.
+
+MATCH_SYSTEM = """You compare two code reviews of the same change. For each numbered comment
+from reviewer A, decide whether any finding from reviewer B reports the same defect: the
+same root cause in the same place or the same behaviour, even if worded differently or
+pointing a few lines away. A finding about a different problem in the same file is not a
+match. Return one verdict per A comment."""
+
+MATCH_SCHEMA = {
+    "type": "object",
+    "properties": {"matches": {"type": "array", "items": {
+        "type": "object",
+        "properties": {"a": {"type": "integer"}, "b": {"type": ["integer", "null"]}, "why": {"type": "string"}},
+        "required": ["a", "b", "why"], "additionalProperties": False}}},
+    "required": ["matches"], "additionalProperties": False,
+}
+
+DISTILL_SYSTEM = """You maintain the review question list of an automated code reviewer. You get
+review comments it MISSED on real pull requests (found by another reviewer), its current
+built-in checklist, and its current learned list. Update the learned list so that next
+time it would find defects of the same KIND in different code.
+
+Rules, all strict:
+- Learn the pattern, never the instance. Each entry names a class of defect and the way
+  of looking that finds it. No file names, paths, function, class, field, endpoint,
+  table, component or product-specific names, no quoted text from the comments, no
+  numbers or ids from them. Write it so it would make sense in an unrelated codebase of
+  the same kind.
+- Each entry has: a question to ask of new code, and a method: the concrete reasoning
+  step a reviewer takes to answer it (what to compare with what, which other code to
+  open, which state or path to try).
+- Only add an entry when at least one missed comment is a real instance of it. Merge
+  with existing entries instead of adding near-duplicates; keep an existing entry unless
+  it is now covered by a broader one.
+- Skip a miss when the built-in checklist already asks it in so many words; list such
+  misses in covered (the reviewer had the question and still missed it), with the
+  checklist item it falls under. Skip pure style or preference comments.
+- Severity: major when the pattern breaks behaviour or data on a normal path, else minor.
+- Keep the list to the strongest entries, at most the given maximum, ordered by how much
+  they would catch."""
+
+DISTILL_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "entries": {"type": "array", "items": {
+            "type": "object",
+            "properties": {"group": {"type": "string"}, "severity": {"type": "string", "enum": ["major", "minor"]},
+                           "question": {"type": "string"}, "method": {"type": "string"},
+                           "instances": {"type": "integer"}},
+            "required": ["group", "severity", "question", "method", "instances"], "additionalProperties": False}},
+        "covered": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["entries", "covered"], "additionalProperties": False,
+}
+
+
+def learn_dir(name):
+    return STATE_DIR / "learn" / name
+
+
+def cr_title(body):
+    return next((ln.strip().strip("*_ ") for ln in body.splitlines()
+                 if ln.strip().startswith("**") and "<" not in ln and len(ln.strip()) > 6), body.strip()[:120])[:160]
+
+
+def cr_text(body, limit=900):
+    """A comment's prose without CodeRabbit's collapsed blocks (diffs, prompts for agents)."""
+    body = re.sub(r"<details>.*?</details>", "", body, flags=re.S)
+    body = re.sub(r"```.*?```", "", body, flags=re.S)
+    body = re.sub(r"<!--.*?-->", "", body, flags=re.S)
+    return re.sub(r"\n{3,}", "\n\n", body).strip()[:limit]
+
+
+def fetch_cr_comments(slug, pr):
+    """CodeRabbit's inline comments on a PR, grouped by the commit each review covered."""
+    raw = run(["gh", "api", f"repos/{slug}/pulls/{pr}/reviews", "--paginate", "-q", ".[]"], check=False).stdout
+    reviews = {r["id"]: r for r in (json.loads(x) for x in raw.splitlines() if x.strip())
+               if "coderabbit" in r["user"]["login"]}
+    raw = run(["gh", "api", f"repos/{slug}/pulls/{pr}/comments", "--paginate", "-q", ".[]"], check=False).stdout
+    out = []
+    for c in (json.loads(x) for x in raw.splitlines() if x.strip()):
+        r = reviews.get(c.get("pull_request_review_id"))
+        if not r or c.get("in_reply_to_id"):
+            continue
+        sev = CR_SEV.search(c.get("body", "")[:400])
+        out.append({"id": c.get("id"), "sha": r["commit_id"], "path": c.get("path"), "line": c.get("original_line") or c.get("line"),
+                    "severity": (sev.group(1) if sev else "?").lower(), "title": cr_title(c.get("body", "")),
+                    "text": cr_text(c.get("body", ""))})
+    return out
+
+
+def our_result_for(name, branch, sha, repo=None):
+    """pushguard's newest cached review whose head is this commit (or, failing that, an
+    ancestor of it on the same branch)."""
+    state = load_state(state_path(name, branch))
+    results = list(state.get("cache", {}).values())
+    exact = [r for r in results if r.get("head") == sha]
+    if exact:
+        return exact[-1]
+    if repo is not None:  # manual push mode: the pushed tip is the reviewed commit plus pushguard's fix commits
+        for r in reversed(results):
+            if r.get("head") and is_ancestor(repo, r["head"], sha):
+                subjects = git(repo, "log", "--format=%s", f"{r['head']}..{sha}", check=False).splitlines()
+                if all(x.startswith(("fix: address pre-push review findings", "fix: clear CSync")) for x in subjects):
+                    return r
+    return None
+
+
+def match_comments(repo, cfg, comments, ours):
+    """{comment index: our item index or None}. One cheap Claude call, no tools."""
+    if not comments:
+        return {}, 0.0
+    if not ours:
+        return {i: None for i in range(len(comments))}, 0.0
+    a = "\n".join(f"[{i}] {c['path']}:{c['line']} ({c['severity']}) {c['title']}\n    {c['text'][:500]}"
+                  for i, c in enumerate(comments))
+    b = "\n".join(f"[{i}] {it['file']}:{it['line']} ({it['severity']}) {it['title']}\n    "
+                  f"{(it.get('failure_scenario') or it.get('explanation') or '')[:300]}" for i, it in enumerate(ours))
+    lc = cfg.get("learn", {})
+    out, cost = claude(repo, MATCH_SYSTEM, f"<reviewer_a>\n{a}\n</reviewer_a>\n\n<reviewer_b>\n{b}\n</reviewer_b>",
+                       MATCH_SCHEMA, cfg, tools="", allowed="", effort="low", model=lc.get("model", "sonnet"))
+    got = {m["a"]: m["b"] for m in out["matches"] if 0 <= m["a"] < len(comments)}
+    return {i: (got.get(i) if got.get(i) is not None and 0 <= got[i] < len(ours) else None)
+            for i in range(len(comments))}, cost
+
+
+def reported(res):
+    """What pushguard showed the user: valid findings it did not drop."""
+    return [it for it in (res or {}).get("items", []) if it.get("valid") and it.get("need_to_fix") != "no"]
+
+
+def comment_key(c):
+    return str(c.get("id") or hashlib.sha1(f"{c.get('path')}|{c.get('title')}".encode()).hexdigest()[:12])
+
+
+def log_misses(name, cfg, pr, comments, matched, reviewed):
+    """Log the comments pushguard missed. A comment logged before (by the watch or an earlier
+    `learn --pr`) is skipped, so nothing is counted or learned twice."""
+    d = learn_dir(name)
+    d.mkdir(parents=True, exist_ok=True)
+    hist = load_json(d / "history.json", {"rounds": []})
+    seen = set(hist.get("seen", []))
+    fresh = [i for i, c in enumerate(comments) if comment_key(c) not in seen]
+    if not fresh:
+        return
+    comments_all, comments = comments, [comments[i] for i in fresh]
+    matched = {j: matched.get(i) for j, i in enumerate(fresh)}
+    with open(d / "inbox.jsonl", "a") as fh:
+        for i, c in enumerate(comments):
+            if matched.get(i) is None and c["severity"] != "trivial":
+                fh.write(json.dumps(dict(c, pr=pr, area=file_area(c["path"] or "", cfg),
+                                         seed=is_seed(c["path"] or "", cfg), reviewed=reviewed)) + "\n")
+    hist["seen"] = sorted(seen | {comment_key(c) for c in comments_all})
+    hist["rounds"].append({"pr": pr, "time": int(time.time()), "comments": len(comments), "reviewed": reviewed,
+                           "matched": sum(1 for v in matched.values() if v is not None)})
+    (d / "history.json").write_text(json.dumps(hist, indent=1))
+
+
+def load_json(path, default):
+    try:
+        return json.loads(Path(path).read_text())
+    except (OSError, json.JSONDecodeError):
+        return default
+
+
+def inbox(name):
+    p = learn_dir(name) / "inbox.jsonl"
+    return [json.loads(x) for x in p.read_text().splitlines() if x.strip()] if p.exists() else []
+
+
+def identifiers(comments):
+    """Names a learned entry must not contain: code spans, path parts, snake_case and camelCase words."""
+    names = set()
+    for c in comments:
+        for part in re.split(r"[/.]", c.get("path") or ""):
+            if len(part) >= 4 and not part.isalpha():
+                names.add(part.lower())
+            elif len(part) >= 4 and re.search(r"[a-z][A-Z]", part):
+                names.add(part.lower())
+        for tok in re.findall(r"`([^`\n]{3,60})`", c.get("text", "") + " " + c.get("title", "")):
+            if re.search(r"[_./()]|[a-z][A-Z]|\d", tok):
+                names.add(tok.lower())
+        for tok in re.findall(r"\b\w*(?:_\w+|[a-z][A-Z]\w*)\b", c.get("text", "")):
+            if len(tok) >= 5:
+                names.add(tok.lower())
+    return names
+
+
+def render_learned(name, area, entries):
+    groups = {}
+    for e in entries:
+        groups.setdefault(" ".join(e["group"].split()) or "General", []).append(e)
+    lines = [f"<!-- Written by `pushguard learn` from review comments it missed in {name}. General patterns only; "
+             f"edit freely, the next learn run merges with what is here. -->"]
+    for g, es in groups.items():
+        lines.append(f"\n## {g}")
+        one = lambda t: " ".join(str(t).split())  # noqa: E731  one line each, so parse_learned reads it back
+        lines += [f"- [{e['severity'].title()}] {one(e['question'])} How to check: {one(e['method'])}" for e in es]
+    return "\n".join(lines) + "\n"
+
+
+def parse_learned(text):
+    entries, group = [], "General"
+    for ln in text.splitlines():
+        if ln.startswith("## "):
+            group = ln[3:].strip()
+        m = re.match(r"- \[(Major|Minor)\] (.*?) How to check: (.*)$", ln)
+        if m:
+            entries.append({"group": group, "severity": m.group(1).lower(), "question": m.group(2),
+                            "method": m.group(3), "instances": 1})
+    return entries
+
+
+def distill(repo, name, cfg, min_new=None):
+    """Turn logged misses into general patterns, one file per area. Returns a summary line."""
+    lc = cfg.get("learn", {})
+    items = inbox(name)
+    need = int(lc.get("distill_after", 5) if min_new is None else min_new)
+    if len(items) < max(1, need):
+        return f"{len(items)} miss(es) waiting; learning starts at {need}."
+    cfg = dict(cfg, _repo=name)
+    by_area, cost, notes, failed = {}, 0.0, [], []
+    for it in items:
+        by_area.setdefault("seed" if it.get("seed") else it["area"], []).append(it)
+    rules_dir = HOME_DIR / lc.get("rules_dir", "rules/local")
+    rules_dir.mkdir(parents=True, exist_ok=True)
+    for area, misses in by_area.items():
+        target_area = "backend" if area == "seed" else area
+        path = rules_dir / f"learned_{name}_{target_area}_auto.md"
+        current = parse_learned(path.read_text()) if path.exists() else []
+        if target_area == "backend":  # seed entries share the backend file under "Seed data:" headings
+            current = [e for e in current if e["group"].startswith("Seed data") == (area == "seed")]
+            current = [dict(e, group=e["group"].replace("Seed data: ", "", 1)) for e in current]
+        builtin = AREA_CHECKLIST.get(target_area, "") + ("\n\n" + SEED_CHECKLIST if area == "seed" else "")
+        miss_text = "\n".join(f"[{i}] ({m['severity']}) {m['title']}\n    {m['text'][:700]}"
+                              for i, m in enumerate(misses))
+        prompt = (f"Area: {target_area}{' (seed and demo-data scripts)' if area == 'seed' else ''}. "
+                  f"Maximum entries: {int(lc.get('max_entries_per_area', 40))}.\n\n"
+                  f"<builtin_checklist>\n{REVIEW_CHECKLIST['logic']}\n{REVIEW_CHECKLIST['contracts']}\n{builtin}\n"
+                  f"</builtin_checklist>\n\n<current_learned_list>\n"
+                  f"{render_learned(name, target_area, current) if current else 'empty'}\n</current_learned_list>\n\n"
+                  f"<missed_comments>\n{miss_text}\n</missed_comments>")
+        try:
+            out, c = claude(repo, DISTILL_SYSTEM, prompt, DISTILL_SCHEMA, cfg, tools="", allowed="",
+                            effort=lc.get("effort", "medium"), model=lc.get("distill_model"))
+        except ClaudeError as exc:
+            cost += exc.cost
+            notes.append(f"{target_area}: failed ({str(exc)[:80]}), kept for the next run")
+            failed += misses
+            continue
+        cost += c
+        banned = identifiers(misses)
+        known = {" ".join(e["question"].split()) for e in current}
+        keep, dropped = [], 0
+        for e in out["entries"]:
+            text = f"{e['question']} {e['method']} {e['group']}".lower()
+            if " ".join(e["question"].split()) not in known and any(re.search(rf"(?<![\w]){re.escape(b)}(?![\w])", text) for b in banned):
+                dropped += 1  # names something from the comments: an instance, not a pattern
+                continue
+            keep.append(e)
+        if target_area == "backend":  # keep the other half of the shared file as it is
+            disk = parse_learned(path.read_text()) if path.exists() else []
+            if area == "seed":
+                keep = [e for e in disk if not e["group"].startswith("Seed data")] + \
+                       [dict(e, group=f"Seed data: {e['group']}") for e in keep]
+            else:
+                keep += [e for e in disk if e["group"].startswith("Seed data")]
+        path.write_text(render_learned(name, target_area, keep))
+        notes.append(f"{target_area}{'/seed' if area == 'seed' else ''}: {len(misses)} miss(es) -> "
+                     f"{len(keep)} entries ({dropped} dropped as too specific, "
+                     f"{len(out['covered'])} already on the checklist)")
+    # The comments have been learned from; keep only counts, not their text.
+    (learn_dir(name) / "inbox.jsonl").write_text("".join(json.dumps(m) + "\n" for m in failed))
+    hist = load_json(learn_dir(name) / "history.json", {"rounds": []})
+    hist.setdefault("distills", []).append({"time": int(time.time()), "misses": len(items), "cost": round(cost, 4),
+                                            "notes": notes})
+    (learn_dir(name) / "history.json").write_text(json.dumps(hist, indent=1))
+    return f"learned from {len(items)} miss(es) (${cost:.2f}): " + "; ".join(notes)
+
+
+def learn_from_review(repo, cfg, slug, pr, sha, branch):
+    """Called by the watch once CodeRabbit has reviewed `sha`."""
+    lc = cfg.get("learn", {})
+    if not lc.get("enabled", True):
+        return None
+    comments = [c for c in fetch_cr_comments(slug, pr) if c["sha"] == sha]
+    if not comments:
+        return None
+    name = repo_name(repo)
+    cfg = dict(cfg, _repo=name)
+    res = our_result_for(name, branch, sha, repo)
+    if res is None:
+        return "no pushguard review of this commit to compare with"
+    ours = reported(res)
+    matched, cost = match_comments(repo, cfg, comments, ours)
+    log_misses(name, cfg, pr, comments, matched, reviewed=True)
+    hit = sum(1 for v in matched.values() if v is not None)
+    line = f"pushguard had {hit} of {len(comments)} CodeRabbit comment(s) (match ${cost:.2f})"
+    if lc.get("auto_distill", True):
+        line += "; " + distill(repo, name, cfg)
+    return line
+
+
+def cmd_learn(args, cfg):
+    repo = Path(git(Path.cwd(), "rev-parse", "--show-toplevel"))
+    cfg = for_repo(cfg, repo)
+    name = repo_name(repo)
+    cfg = dict(cfg, _repo=name)
+    if args.status:
+        hist = load_json(learn_dir(name) / "history.json", {"rounds": []})
+        rounds = hist.get("rounds", [])
+        seen = sum(r["comments"] for r in rounds if r.get("reviewed"))
+        hit = sum(r["matched"] for r in rounds if r.get("reviewed"))
+        say(f"{name}: {len(inbox(name))} miss(es) waiting; {len(rounds)} CodeRabbit round(s) logged; "
+            f"pushguard had {hit} of {seen} comment(s) on commits it reviewed; "
+            f"{len(hist.get('distills', []))} learn run(s).")
+        for area in ("frontend", "backend", "docs", "other"):
+            for p in learned_files(area, cfg):
+                say(f"  {p}: {len(parse_learned(p.read_text()))} entries")
+        return 0
+    m = re.search(r"github\.com[:/]([^/]+/[^/]+?)(\.git)?$", git(repo, "remote", "get-url", "origin", check=False))
+    for pr in args.pr or []:
+        if not m:
+            say("No GitHub origin remote.")
+            return 1
+        comments = fetch_cr_comments(m.group(1), pr)
+        by_sha = {}
+        for c in comments:
+            by_sha.setdefault(c["sha"], []).append(c)
+        for sha, cs in by_sha.items():
+            branch = run(["gh", "pr", "view", str(pr), "--repo", m.group(1), "--json", "headRefName", "-q",
+                          ".headRefName"], check=False).stdout.strip()
+            res = our_result_for(name, branch, sha) if branch else None
+            matched, _ = match_comments(repo, cfg, cs, reported(res)) if res else ({i: None for i in range(len(cs))}, 0)
+            log_misses(name, cfg, pr, cs, matched, reviewed=res is not None)
+            say(f"PR #{pr} {sha[:9]}: {len(cs)} comment(s), "
+                f"{'pushguard had ' + str(sum(v is not None for v in matched.values())) if res else 'no pushguard review to compare, all logged'}")
+    say(distill(repo, name, cfg, min_new=1 if (args.now or args.pr) else None))
     return 0
 
 
@@ -1976,6 +2558,10 @@ def main():
     w.add_argument("--branch")
     w.add_argument("--sha")
     sub.add_parser("report", help="open the newest report for this branch")
+    ln = sub.add_parser("learn", help="learn review patterns from CodeRabbit comments pushguard missed")
+    ln.add_argument("--pr", type=int, action="append", help="also read this PR's CodeRabbit comments")
+    ln.add_argument("--now", action="store_true", help="learn from the waiting misses now")
+    ln.add_argument("--status", action="store_true", help="show the catch rate and learned files")
     sub.add_parser("install-hook", help="add the hook to this repo only (when the global hook is not used)")
     sub.add_parser("uninstall-hook", help="remove that hook from this repo")
     for name in ("on", "off", "status"):
@@ -1983,7 +2569,7 @@ def main():
     argv = sys.argv[1:]
     if not argv or argv[0].startswith("-"):
         argv = ["review"] + argv  # plain `pushguard` or `pushguard --full` means review
-    if len(argv) >= 2 and argv[0] == "review" and argv[1] in ("on", "off", "status", "install-hook", "uninstall-hook", "report"):
+    if len(argv) >= 2 and argv[0] == "review" and argv[1] in ("on", "off", "status", "install-hook", "uninstall-hook", "report", "learn"):
         argv = argv[1:]  # the old ai-review alias adds "review"
     args = parser.parse_args(argv)
     cfg = load_config()
@@ -1992,6 +2578,8 @@ def main():
     try:
         if args.cmd == "report":
             return cmd_report(args, cfg)
+        if args.cmd == "learn":
+            return cmd_learn(args, cfg)
         if args.cmd == "install-hook":
             return cmd_install_hook(args, cfg)
         if args.cmd == "uninstall-hook":

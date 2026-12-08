@@ -59,6 +59,9 @@ Open a new terminal and restart VS Code. Every `git push` in every repo is now r
 | `pushguard off` / `on` | Turns pushguard off or back on |
 | `pushguard status` | Shows whether it is on, plus the main settings |
 | `pushguard report` | Opens this branch's newest report |
+| `pushguard learn --status` | How many CodeRabbit comments pushguard had, and the learned lists |
+| `pushguard learn --pr 12` | Learns from a PR's CodeRabbit comments (all count as misses if pushguard never reviewed it) |
+| `pushguard learn --now` | Learns from the misses waiting now instead of waiting for 5 |
 
 ## What it works out by itself
 
@@ -80,12 +83,21 @@ Open a new terminal and restart VS Code. Every `git push` in every repo is now r
    - backend: check-then-write races, dates and time zones, 422/409 instead of 500,
      migrations for existing databases
    - docs: stale facts, broken links, trackers out of sync
+   - seed and fixture scripts: seeded rows that break the app's own rules (two holders
+     of one slot, a check that ignores the row's kind, dates out of order), lookups that
+     miss a column, approvals that disagree with what they approve, re-runs and resets
 
    It traces each change the way the review comments it learned from were found: the
    normal path, then a second actor (a pending save, a failed request, a second request,
    a future effective date, the bulk or approval path), then the callers, other writers
-   and docs outside the diff. It keeps a finding only when it can write a concrete
-   failure scenario (inputs, steps, wrong result), and titles it as the failure.
+   and docs outside the diff. It also looks in five ways that a line-by-line read
+   misses: statements that contradict the code or older lines (contradiction), rows that
+   break rules the app enforces elsewhere (invariants), a fix applied to one path but not
+   to the others that do the same job (siblings), states an item can reach that the
+   change does not handle (lifecycle), and new disabled or required states that leave
+   the user unable to finish or undo (the user's way out). It keeps a finding only when
+   it can write a concrete failure scenario (inputs, steps, wrong result), and titles it
+   as the failure.
 2. **Severity, as defined in its instructions:**
    - **critical:** breaks production, loses or corrupts data, or leaks secrets
    - **major:** wrong behaviour or wrong data on a normal path
@@ -101,6 +113,37 @@ still fails, the others are kept and the summary says the review is incomplete.
 
 Severity is Claude's judgment against those definitions, so it can vary between runs. Only
 the scanners (gitleaks, semgrep, bandit) give the same answer every time.
+
+## Doc checks (free)
+
+Before Claude runs, plain pattern checks read the Markdown lines a push adds. No Claude
+call is needed:
+
+- a table row with a different number of cells than its header
+- an id (`D-012`, `G-3`, `C4`) defined twice in one table, heading list or file
+- a cited file path that is not in the commit (gitignored paths are allowed)
+- an absolute local path (`/Users/...`)
+- a citation that has no entry in the project's source log, or whose source text was not
+  saved (set `doc_checks.citations` and `doc_checks.unsaved_pattern`)
+
+Findings a script can settle are reported as they are. Wording hits ("confirmed" with no
+source on the line, an id repeated across two tables) go to the verify pass first.
+
+## Learning from CodeRabbit
+
+After a push, the CodeRabbit watch waits for CodeRabbit's review of that commit. It then
+compares each CodeRabbit comment with pushguard's own report for the commit (one cheap
+call), and logs the comments pushguard missed. Once 5 misses are waiting
+(`learn.distill_after`), one more call turns them into review questions, one list per kind
+of file, in `rules/local/learned_<repo>_<area>_auto.md` (gitignored). The next review
+reads them.
+
+It learns patterns, not comments. Each entry is a kind of defect plus the way of looking
+that finds it ("compare the deferred path's checks with the immediate path's"). Entries
+that name anything from the comments (files, functions, fields, ids) are dropped. The
+comment text is deleted from the log once it has been learned from. A miss the built-in
+checklist already covers is counted, not added. Edit the learned files freely: the next
+run merges with what is there.
 
 ## Reports
 
@@ -147,6 +190,14 @@ gitignored), so `git pull` never conflicts with them.
 | `claude.max_budget_usd` | `3` | Cost cap for each Claude call |
 | `scanners.*` | `true` | Run gitleaks, semgrep, bandit when installed |
 | `coderabbit_watch.enabled` | `true` | Notify when CodeRabbit reviews the pushed commit |
+| `learn.enabled` / `auto_distill` | `true` / `true` | Log CodeRabbit comments pushguard missed; learn from them automatically |
+| `learn.distill_after` | `5` | Misses to collect before learning |
+| `learn.model` / `distill_model` | `sonnet` / your default | Model that matches comments / that writes the patterns |
+| `learn.max_entries_per_area` | `40` | Cap on each learned list |
+| `doc_checks.enabled` | `true` | The free Markdown checks |
+| `doc_checks.citations` | `[]` | `{"pattern": regex with one group, "index_files": [globs]}`: citations that must appear in a source log |
+| `doc_checks.unsaved_pattern` | none | A regex matching a source-log row whose text was not saved |
+| `review.seed_globs` | `*seed*`, `*fixture*`, ... | Files that get the seed-data questions |
 
 ## Cost and accuracy
 
@@ -181,6 +232,21 @@ Re-measured 2026-12-08 on two more PRs (one backend and docs, 35 files; one docs
 
 Most of what it still misses are research-doc nits (save the source text, keep a question
 open, unique ids). Two PRs is a small sample: treat these numbers as a direction.
+
+Re-measured 2026-12-09 on 6 more PRs (4 from one repo, 2 from another; 11 CodeRabbit
+review rounds, 46 comments), reviewing exactly the commits CodeRabbit reviewed. The
+learned lists used for this test were learned only from 5 other PRs, so nothing in the
+test was seen while learning:
+
+| | Before (doc checks, learning, seed list and methods off) | Now |
+|---|---|---|
+| CodeRabbit Majors caught | 7 of 17 | 9 of 17 |
+| All CodeRabbit comments matched | 15 of 46 | 18 of 46 |
+| Cost for the 11 rounds | $43.87 | $38.09 |
+
+A gain, but a modest one on a small sample: two rounds got worse by one comment each, and
+runs vary. The doc checks matched none of CodeRabbit's comments in this test (they did
+catch an earlier PR's empty table columns and duplicate ids), but they cost nothing.
 
 It is a strong fallback when CodeRabbit is rate limited, not a replacement. It has not been
 measured on other projects.

@@ -109,7 +109,14 @@
         "rules_files": []
       }
     },
-    "docs_effort": null
+    "docs_effort": null,
+    "seed_globs": [
+      "*seed*",
+      "*fixture*",
+      "*/seeds/*",
+      "*/fixtures/*",
+      "*demo_data*"
+    ]
   },
   "block_on_csync": false,
   "csync": {
@@ -129,5 +136,24 @@
     ],
     "extra_patterns": [],
     "extra_known_strings": []
+  },
+  "doc_checks": {
+    "enabled": true,
+    "globs": [
+      "*.md",
+      "*.mdx"
+    ],
+    "max_findings": 40,
+    "citations": []
+  },
+  "learn": {
+    "enabled": true,
+    "auto_distill": true,
+    "distill_after": 5,
+    "model": "sonnet",
+    "distill_model": null,
+    "effort": "medium",
+    "max_entries_per_area": 40,
+    "rules_dir": "rules/local"
   }
 }
