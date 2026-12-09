@@ -1137,10 +1137,25 @@ FIX_SCHEMA = {
 }
 
 
+CSYNC_MARKERS = ["keyboards.json", "grade.sh", "grader", "app.config", "backend/data/state_schema.json"]
+
+
+def csync_detected(repo, cfg):
+    """A CSync-checked environment repo carries several of these files; an ordinary repo has at most one."""
+    marks = cfg.get("csync", {}).get("markers", CSYNC_MARKERS)
+    return sum((repo / m).exists() for m in marks) >= int(cfg.get("csync", {}).get("min_markers", 2))
+
+
 def csync_on(repo, cfg):
+    """csync.repos: "auto" (default) turns the checks on only in repos that look like CSync
+    environments; ["*"] means every repo; a list of names means those repos."""
     c = cfg.get("csync", {})
-    names = c.get("repos", ["*"])
-    return c.get("enabled", True) and ("*" in names or repo_name(repo) in names)
+    if not c.get("enabled", True):
+        return False
+    names = c.get("repos", "auto")
+    if names == "auto" or names == ["auto"]:
+        return csync_detected(repo, cfg)
+    return "*" in names or repo_name(repo) in names
 
 
 def repo_enabled(repo, cfg):
@@ -2463,6 +2478,59 @@ def cmd_toggle(args, cfg):
 
 # ----------------------------------------------------------------- commands
 
+def setup_lines(repo, cfg):
+    """What pushguard worked out for this repo: nothing here needs hand setup."""
+    files = git(repo, "ls-files", check=False).splitlines()
+    areas = {}
+    for f in files:
+        areas[file_area(f, cfg)] = areas.get(file_area(f, cfg), 0) + 1
+    kinds = ", ".join(f"{a} {n}" for a, n in sorted(areas.items(), key=lambda x: -x[1]) if a != "other") or "none"
+    check = detect_check_command(repo, cfg, [f for f in files if f.endswith(".py")][:1]) or "none found"
+    if check.startswith("ruff check "):
+        check = "ruff on the changed Python files"
+    docs = [n for n in cfg.get("rules_files", []) + cfg.get("review", {}).get("repo_docs", []) if (repo / n).exists()]
+    scanners = [t for t, on in cfg.get("scanners", {}).items() if on and shutil.which(t)]
+    missing = [t for t, on in cfg.get("scanners", {}).items() if on and not shutil.which(t)]
+    learned = [p.name for a in ("frontend", "backend", "docs", "other") for p in learned_files(a, dict(cfg, _repo=repo_name(repo)))]
+    return [
+        f"Repo {repo_name(repo)}, default branch {detect_default_branch(repo, cfg)}",
+        f"Files by kind: {kinds} (each kind gets its own checklist)",
+        f"Repo rules read on every review: {', '.join(docs) or 'none (add AGENTS.md or CLAUDE.md to teach it your conventions)'}",
+        f"Check run before a fix is committed: {check}",
+        f"CSync checks: {'on (this looks like a CSync environment repo)' if csync_on(repo, cfg) else 'off (not a CSync environment repo)'}",
+        f"Scanners: {', '.join(scanners) or 'none'}" + (f"; not installed: {', '.join(missing)}" if missing else ""),
+        "Learning from CodeRabbit: " + ("on" if shutil.which("gh") and cfg.get("learn", {}).get("enabled", True)
+                                       else "off (install and sign in to the gh CLI to turn it on)")
+        + (f"; learned lists: {', '.join(learned)}" if learned else "; nothing learned yet"),
+    ]
+
+
+def first_run(repo, cfg):
+    """Print the setup summary the first time pushguard sees a repo."""
+    mark = STATE_DIR / "setup" / repo_name(repo)
+    if mark.exists():
+        return
+    try:
+        lines = setup_lines(repo, cfg)
+    except (RuntimeError, OSError):
+        return
+    say(color("pushguard: first review in this repo. Set up automatically:", "1"))
+    for ln in lines:
+        say("  " + ln)
+    say(color("  See this again with: pushguard setup", "2"))
+    mark.parent.mkdir(parents=True, exist_ok=True)
+    mark.write_text("\n".join(lines) + "\n")
+
+
+def cmd_setup(args, cfg):
+    repo = Path(git(Path.cwd(), "rev-parse", "--show-toplevel"))
+    cfg = for_repo(cfg, repo)
+    say(color(f"pushguard {'is ON' if repo_enabled(repo, cfg) and not DISABLED_FLAG.exists() else 'is OFF'} for this repo", "1"))
+    for ln in setup_lines(repo, cfg):
+        say("  " + ln)
+    return 0
+
+
 def cmd_hook(args, cfg):
     if DISABLED_FLAG.exists():
         return 0
@@ -2471,6 +2539,7 @@ def cmd_hook(args, cfg):
     if not repo_enabled(repo, cfg):
         return 0
     default_branch = cfg["default_branch"] = detect_default_branch(repo, cfg)
+    first_run(repo, cfg)
     head_now = git(repo, "rev-parse", "HEAD")
     status = 0
     for line in sys.stdin.read().splitlines():
@@ -2504,6 +2573,10 @@ def cmd_hook(args, cfg):
 
 def cmd_csync_only(repo, cfg, base, head, mode, branch):
     """Only the CSync pre-push checks: no Claude calls, no tokens. Pattern hits are unconfirmed."""
+    if not csync_on(repo, cfg):
+        say("CSync checks are off here: this repo does not look like a CSync environment. "
+            "Set csync.repos to [\"*\"] or list this repo to run them anyway.")
+        return 0
     candidates, certain, info = stage_csync(repo, cfg, base, head, cfg.get("default_branch", "origin/main"))
     items = certain + candidates
     for it in certain:
@@ -2526,6 +2599,8 @@ def cmd_review(args, cfg):
     branch = args.branch or git(repo, "rev-parse", "--abbrev-ref", "HEAD")
     cfg["default_branch"] = detect_default_branch(repo, cfg)
     base, mode = plan_manual_range(repo, head, cfg["default_branch"], args.base, args.full)
+    if not args.json_out:
+        first_run(repo, cfg)
     if args.csync:
         return cmd_csync_only(repo, cfg, base, head, mode, branch)
     res = stage_review(repo, cfg, base, head, mode, branch, use_cache=not args.no_cache,
@@ -2593,6 +2668,7 @@ def main():
     ln.add_argument("--pr", type=int, action="append", help="also read this PR's CodeRabbit comments")
     ln.add_argument("--now", action="store_true", help="learn from the waiting misses now")
     ln.add_argument("--status", action="store_true", help="show the catch rate and learned files")
+    sub.add_parser("setup", help="show what pushguard worked out for this repo")
     sub.add_parser("install-hook", help="add the hook to this repo only (when the global hook is not used)")
     sub.add_parser("uninstall-hook", help="remove that hook from this repo")
     for name in ("on", "off", "status"):
@@ -2600,7 +2676,7 @@ def main():
     argv = sys.argv[1:]
     if not argv or argv[0].startswith("-"):
         argv = ["review"] + argv  # plain `pushguard` or `pushguard --full` means review
-    if len(argv) >= 2 and argv[0] == "review" and argv[1] in ("on", "off", "status", "install-hook", "uninstall-hook", "report", "learn"):
+    if len(argv) >= 2 and argv[0] == "review" and argv[1] in ("on", "off", "status", "setup", "install-hook", "uninstall-hook", "report", "learn"):
         argv = argv[1:]  # the old ai-review alias adds "review"
     args = parser.parse_args(argv)
     cfg = load_config()
@@ -2611,6 +2687,8 @@ def main():
             return cmd_report(args, cfg)
         if args.cmd == "learn":
             return cmd_learn(args, cfg)
+        if args.cmd == "setup":
+            return cmd_setup(args, cfg)
         if args.cmd == "install-hook":
             return cmd_install_hook(args, cfg)
         if args.cmd == "uninstall-hook":

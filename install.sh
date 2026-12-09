@@ -48,14 +48,39 @@ alias pushguard='python3 "${HERE}/pushguard.py"'
 EOT
 echo "Added the pushguard command to ${RC_FILE}."
 
-# 4. Optional scanners
+# 4. Security scanners (optional; installed for you when Homebrew or pip is available)
 missing=()
 for t in gitleaks semgrep bandit; do command -v "$t" >/dev/null || missing+=("$t"); done
-if [ ${#missing[@]} -gt 0 ]; then
-  echo "Optional security scanners not installed: ${missing[*]} (install with: brew install ${missing[*]})"
+if [ ${#missing[@]} -gt 0 ] && [ "${PUSHGUARD_NO_SCANNERS:-}" != "1" ]; then
+  if command -v brew >/dev/null; then
+    echo "Installing scanners with Homebrew: ${missing[*]}"
+    brew install "${missing[@]}" >/dev/null 2>&1 || echo "  Homebrew could not install some of them; pushguard runs without them."
+  elif command -v pipx >/dev/null || command -v pip3 >/dev/null; then
+    pip_tools=(); for t in "${missing[@]}"; do [ "$t" != gitleaks ] && pip_tools+=("$t"); done
+    for t in "${pip_tools[@]}"; do
+      echo "Installing $t with pip"
+      if command -v pipx >/dev/null; then pipx install "$t" >/dev/null 2>&1; else pip3 install --user -q "$t" >/dev/null 2>&1; fi \
+        || echo "  Could not install $t; pushguard runs without it."
+    done
+    [[ " ${missing[*]} " == *" gitleaks "* ]] && echo "gitleaks needs Homebrew or a download from github.com/gitleaks/gitleaks; pushguard runs without it."
+  else
+    echo "Optional scanners not installed: ${missing[*]}. pushguard runs without them."
+  fi
 fi
+
+# 5. GitHub CLI: lets pushguard read CodeRabbit's review and learn from what it missed
+if ! command -v gh >/dev/null; then
+  if command -v brew >/dev/null && [ "${PUSHGUARD_NO_SCANNERS:-}" != "1" ]; then
+    echo "Installing the GitHub CLI (gh) with Homebrew"
+    brew install gh >/dev/null 2>&1 || echo "  Could not install gh; learning from CodeRabbit stays off."
+  else
+    echo "GitHub CLI (gh) not found: learning from CodeRabbit stays off until it is installed."
+  fi
+fi
+command -v gh >/dev/null && ! gh auth status >/dev/null 2>&1 && echo "Run 'gh auth login' once so pushguard can read CodeRabbit reviews."
 
 echo
 echo "Done. Open a new terminal and restart VS Code. Every git push is now reviewed."
+echo "Nothing to set up per repo: the first push in each repo prints what pushguard found (pushguard setup shows it again)."
 echo "  Try it without pushing:  pushguard        Turn off / on:  pushguard off / pushguard on"
 echo "  Skip once:  PUSHGUARD_SKIP=1 git push    Remove:  ./uninstall.sh"

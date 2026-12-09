@@ -55,6 +55,7 @@ Open a new terminal and restart VS Code. Every `git push` in every repo is now r
 | `pushguard` | Reviews unpushed commits now, without pushing |
 | `pushguard --full` | Reviews the whole branch against the default branch |
 | `pushguard --fix` | Reviews and fixes without asking |
+| `pushguard setup` | What it worked out for this repo: kinds of file, rules, check command, CSync, scanners, learning |
 | `pushguard --csync` | Only the CSync checks: ~2 s, no Claude calls, no cost |
 | `pushguard off` / `on` | Turns pushguard off or back on |
 | `pushguard status` | Shows whether it is on, plus the main settings |
@@ -71,7 +72,19 @@ Open a new terminal and restart VS Code. Every `git push` in every repo is now r
   the lockfile), then `ruff check` on changed Python files.
 - **No check found:** fixes are left uncommitted in your working tree, never committed
   unchecked. Set `fix.post_fix_command` to the repo's check to change that.
-- **Repo rules:** `AGENTS.md`, `CLAUDE.md` and `.coderabbit.yaml`, when the repo has them.
+- **Repo rules:** `AGENTS.md`, `CLAUDE.md`, `CONTRIBUTING.md`, `.github/copilot-instructions.md`,
+  `.cursorrules` and `.coderabbit.yaml`, when the repo has them.
+- **CSync checks:** on only in repos that look like CSync environments (at least two of
+  `keyboards.json`, `grade.sh`, `grader/`, `app.config`, `backend/data/state_schema.json`).
+  Ordinary repos never see them.
+- **Checklists per kind of file:** frontend, backend, docs and seed files are recognised
+  by extension and path.
+- **Learned lists:** each repo gets its own, built from the CodeRabbit comments it missed
+  (needs the `gh` CLI, signed in). Nothing is shared between repos.
+
+The first push in a repo prints what it found. `pushguard setup` shows it again any time.
+The installer also installs the scanners (gitleaks, semgrep, bandit) and `gh` with Homebrew
+or pip when they are missing; set `PUSHGUARD_NO_SCANNERS=1` to skip that.
 
 ## How it finds Major and Minor issues
 
@@ -166,7 +179,7 @@ gitignored), so `git pull` never conflicts with them.
 | `fix.post_fix_command` | `auto` | The check fixes must pass; `auto` detects it (see above) |
 | `fix.commit_without_check` | `false` | `true` commits fixes even when the repo has no check |
 | `fix.protected_paths` / `csync.protected_paths` | `scripts/*`, `docker/start.sh`, `.github/*`, `CODEOWNERS` | Never auto-fixed, only reported |
-| `csync.repos` | `["*"]` | Repos that get the CSync checks |
+| `csync.repos` | `"auto"` | `"auto"`: repos that look like CSync environments; `["*"]`: every repo; or a list of repo names |
 | `csync.block` | `false` | Structural CSync failures always ask "Push anyway?"; `true` makes confirmed wording hits ask too |
 | `csync.import_check` / `main_status` | `true` | App import on a throwaway database (needs `uv`); main's CSync result (needs `gh`) |
 | `csync.extra_patterns` / `extra_known_strings` | `[]` | Your project's own patterns and strings that failed real CSync runs |

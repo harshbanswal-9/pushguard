@@ -57,7 +57,10 @@
     "single_pass_under_lines": 200,
     "repo_docs": [
       "AGENTS.md",
-      "CLAUDE.md"
+      "CLAUDE.md",
+      "CONTRIBUTING.md",
+      ".github/copilot-instructions.md",
+      ".cursorrules"
     ],
     "repo_docs_max_chars": 50000,
     "repo_docs_drop_sections": [
@@ -120,9 +123,7 @@
   },
   "block_on_csync": false,
   "csync": {
-    "repos": [
-      "*"
-    ],
+    "repos": "auto",
     "enabled": true,
     "block": false,
     "main_status": true,
