@@ -31,7 +31,7 @@ CONFIG_PATH = HOME_DIR / "config.json"
 STATE_DIR = Path(os.environ.get("PUSHGUARD_STATE_DIR") or os.environ.get("AI_REVIEWER_STATE_DIR") or HOME_DIR / ".state")
 REPORT_DIR = Path(os.environ.get("PUSHGUARD_REPORT_DIR") or os.environ.get("AI_REVIEWER_REPORT_DIR") or HOME_DIR / "reports")
 ZERO = "0" * 40
-PROMPT_VERSION = "9"
+PROMPT_VERSION = "10"
 SEVERITIES = ["critical", "major", "minor"]
 CATEGORIES = ["bug", "security", "csync", "repo-rule", "performance", "other"]
 
@@ -307,6 +307,9 @@ def doc_checks(repo, base, head, files, cfg):
         if not new:
             continue
         lines = git(repo, "show", f"{head}:{f}", check=False).splitlines()
+        # A path or citation the file already had before this push is not this push's to fix:
+        # a line edited for spelling must not re-flag the references it always carried.
+        before = git(repo, "show", f"{base}:{f}", check=False) if base else ""
         # Tables: every row has the header's number of cells; ids in the first cell are unique.
         header, seen_ids, in_code, table_no = None, {}, False, 0
         for n, text in enumerate(lines, 1):
@@ -350,11 +353,13 @@ def doc_checks(repo, base, head, files, cfg):
                           [m.group(1) for m in MD_LINK.finditer(text) if not re.match(r"[a-z]+:|#|mailto:", m.group(1))]:
                 if any(ch in target for ch in "*<{$") or ".." in target.lstrip("./") or target.startswith(("/", "http")):
                     continue
-                if not path_exists(tree, f, target):
+                if target not in before and not path_exists(tree, f, target):
                     missing_paths.append((n, target))
             for rx, idx in cites:
                 for m in rx.finditer(text):
                     key = m.group(1)
+                    if key in before:
+                        continue
                     texts = index_text.get(tuple(idx))
                     if texts is None:
                         texts = index_text[tuple(idx)] = [git(repo, "show", f"{head}:{p}", check=False)
@@ -869,16 +874,23 @@ ids this push fixes."""
 
 REVIEW_CHECKLIST = {
     "logic": """1. Inputs and validation: empty, whitespace-only, None, wrong type, out of range, duplicates,
-   case and non-ASCII text; every rule the UI enforces is also enforced on the server.
+   case and non-ASCII text; every rule the UI enforces is also enforced on the server, and the
+   UI accepts every value the server accepts or returns (a saved record can be saved again).
+   A stricter rule must not reject rows already stored under the old rule when an unrelated
+   field is saved.
 2. Business rules: limits, date and period boundaries, effective dating, overlaps, status
    transitions, and rules that can be bypassed by another path (backdating, a different
-   endpoint, bulk or import paths, a second request).
+   endpoint, bulk or import paths, a second request). After a reject, cancel or failure, can
+   the item be submitted again, or does a guard treat that state as final?
 3. Data integrity: transactions and partial writes, stale or concurrent saves that overwrite or
    delete data, uniqueness, orphans and cascades, reading back exactly the rows written,
    migrations and seeds consistent with the models and with each other.
 4. Errors: missing rows, tables or keys; exceptions that become 500s; failures shown as an empty
    result; wrong status codes; resources not released (transactions held open, files).
-5. Security and authorization: users reading or changing other users' data, injection, secrets.""",
+5. Security and authorization: users reading or changing other users' data, injection, secrets.
+   A check applied in only one branch (one kind of approver, one value being None): can the
+   caller pick the other branch to skip it? A locked field: is clearing it refused too, not
+   only changing it?""",
     "contracts": """6. Contracts: request/response schemas match behaviour; OpenAPI descriptions and examples are
    true; frontend and backend agree on fields, types and units; older clients that omit fields.
 7. Frontend: stale state when switching items, periods or pages (keys, effect dependencies);
@@ -899,6 +911,7 @@ F1. While a request is pending: can the user submit twice, page, switch item or 
     change a dialog, selection or banner that now belongs to a different item?
 F2. When a request fails: is the error shown with a way to retry, or does it look like "no
     results", a blank panel or a disabled control? Check every query's error path, not only one.
+    When the user corrects the input, is every copy of the error cleared, not only one?
 F3. When the selected item, period, page or source data changes: are drafts, open editors,
     pickers, searches and selections reset or re-derived (key, effect dependencies)? Does
     useState(initialFromProps) keep stale values?
@@ -907,7 +920,10 @@ F4. Unsaved changes: do navigation, version switches and close buttons go throug
 F5. Keyboard and accessibility: can every new control be reached and operated by keyboard?
     Do roles match the keyboard behaviour? Is focus restored after a row, note or dialog is
     removed or closed? Are inputs linked to their error text? Is text contrast sufficient?
-F6. Lists and search: does search or selection cover every page, not only the first? Are list
+    Does each ARIA value mean the state it marks? Does aria-hidden content reach screen
+    readers some other way?
+F6. Lists and search: does search or selection cover every page, not only the first? After a
+    save, are all loaded pages refreshed, not only the first? Are list
     keys stable ids, not positions? Do sizes come from measurement, not assumed pixel values?
 F7. Values: units, time zones, formats and labels match what the backend returns and what the
     user's settings say; read-only views use the same formatting as editable ones.
@@ -915,7 +931,9 @@ F8. Forms built from configuration or loaded data: can Save run before the confi
     lookups or definitions have loaded, or after they failed? Does changing a parent field
     clear or re-validate the child fields whose options depended on it?
 F9. Partial edit forms: does saving send fields the form does not show, so they are dropped
-    or reset? Does a value the user typed survive a step change, a refetch or a default
+    or reset? Do fields hidden or disabled by another input still send their old values, so
+    the server validates or stores them? After a save, is local state dropped before the
+    refetched data arrives, so the old value flashes back? Does a value the user typed survive a step change, a refetch or a default
     recomputation?
 F10. A revert or restyle: does it bring back behaviour, glyphs, guards or states that the
     reverted code had fixed?""",
@@ -925,7 +943,8 @@ B1. Check-then-write: can two requests pass the same check before either writes?
 B2. Dates: time zones, DST, overnight spans, inclusive/exclusive period ends, and the
     configuration version in force on that date (not today's or the earliest).
 B3. Derived data: after this write, are stored totals, balances, generated rows and caches that
-    depend on it recomputed, retired or restored symmetrically?
+    depend on it recomputed, retired or restored symmetrically? Does a new calculation read
+    every place the value is written (opening rows, copies, transfers), not only one?
 B4. Bad input: does it get 422 (invalid) or 409 (conflict) instead of a 500? Are the status codes
     and fields documented in the OpenAPI description true?
 B5. Scale: unbounded reads, loading every row to count or check existence, per-row queries,
@@ -935,7 +954,8 @@ B6. Schema and seeds: does an existing database get the change (migration or bac
 B7. Deletes and type changes: what happens to rows that reference the changed row?
 B8. Tests: fixed dates that will expire, missing cleanup, global settings not restored, asserts
     that no longer test the change, a monkeypatch that does not reach the code under test,
-    tests that pass or fail depending on which module ran first.
+    tests that pass or fail depending on which module ran first, a test module that imports
+    another module's setup or teardown and loses shared state.
 B9. Approval and pending work: when a request waits for approval, is the stored payload still
     valid when it is approved (a later edit, a changed threshold or approver, a duplicate
     pick, a decided step)? Can another entry point (a different id, a related event, a
@@ -943,10 +963,14 @@ B9. Approval and pending work: when a request waits for approval, is the stored 
 B10. Future-dated and effective-dated changes: is a change with a future effective date
     applied now, or a pending change expired, overwritten or blanked by another save?
 B11. Sensitive data: are account numbers, SSNs or tokens stored in request payloads, logs,
-    audit rows or responses that do not need them in full?""",
+    audit rows or responses that do not need them in full?
+B12. Queries: does a nested subquery really refer to the outer row? Do an in-memory sort and
+    the database query that feeds it use the same order and tie-break? Is the same filter used
+    where a value is computed and where it is shown?""",
     "docs": """For every changed document, ask:
 D1. Is a behaviour that depends on configuration stated as always true?
 D2. Does a new fact leave an older conflicting statement elsewhere in the same file or docs?
+    Does a new or changed decision name the earlier one it replaces?
 D3. Do status, tracker, index and coverage files that list this item still agree with it?
 D4. Do links, paths, ids and labels point at things that exist and match the code?
 D5. Are limitations recorded where the repository says they belong?
@@ -954,7 +978,9 @@ D6. Was a generated file edited by hand instead of regenerated? Does the Markdow
 D7. Does each claim cite a source that really shows it? Is a fact the source does not settle
     kept open or unconfirmed instead of stated as settled?
 D8. Are new ids, decision numbers and headings unique? Is a "next step" or status still true
-    after this change merges?""",
+    after this change merges?
+D9. On every edited line, are the other facts on it (paths, names, numbers) still true? When
+    an entry is deleted, does the thing it described still exist and lose its only record?""",
 }
 
 
